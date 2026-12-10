@@ -39,6 +39,7 @@ public:
 	bool requesting() const {
 		return _requesting;
 	}
+	void finishDifference(ChannelData *channel);
 	bool waitingForSkipped() const {
 		return _waitingForSkipped;
 	}

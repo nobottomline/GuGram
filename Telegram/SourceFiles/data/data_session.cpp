@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_bot.h"
 #include "api/api_premium.h"
 #include "api/api_text_entities.h"
+#include "api/api_updates.h"
 #include "api/api_user_names.h"
 #include "chat_helpers/stickers_lottie.h"
 #include "core/application.h"
@@ -4326,10 +4327,14 @@ not_null<WebPageData*> Session::processWebpage(const MTPWebPage &data) {
 		return processWebpage(data.c_webPage());
 	case mtpc_webPageEmpty: {
 		const auto result = webpage(data.c_webPageEmpty().vid().v);
+		const auto changed = (result->type != WebPageType::None);
+		const auto wasPending = (result->pendingTill > 0);
 		result->type = WebPageType::None;
-		if (result->pendingTill > 0) {
+		if (wasPending) {
 			result->pendingTill = 0;
 			result->failed = 1;
+		}
+		if (changed || wasPending) {
 			notifyWebPageUpdateDelayed(result);
 		}
 		return result;
@@ -5507,6 +5512,7 @@ bool Session::hasPendingWebPageGamePollTodoListNotification() const {
 }
 
 void Session::notifyWebPageUpdateDelayed(not_null<WebPageData*> page) {
+	_session->updates().notifyWebPageChanged();
 	const auto invoke = !hasPendingWebPageGamePollTodoListNotification();
 	_webpagesUpdated.insert(page);
 	if (invoke) {

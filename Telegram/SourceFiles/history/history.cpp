@@ -464,6 +464,10 @@ bool History::skipCloudDraftUpdate(
 		|| (i != _acceptCloudDraftsAfter.end() && date < i->second);
 }
 
+bool History::savingCloudDraft(MsgId topicRootId, PeerId monoforumPeerId) const {
+	return _savingCloudDraftRequests.contains(Data::DraftKey::Local(topicRootId, monoforumPeerId));
+}
+
 void History::startSavingCloudDraft(
 		MsgId topicRootId,
 		PeerId monoforumPeerId) {
@@ -482,8 +486,10 @@ void History::finishSavingCloudDraft(
 			_savingCloudDraftRequests.erase(i);
 		}
 	}
-	auto &after = _acceptCloudDraftsAfter[key];
-	after = std::max(after, savedAt + kSkipCloudDraftsFor);
+	if (savedAt) {
+		auto &after = _acceptCloudDraftsAfter[key];
+		after = std::max(after, savedAt + kSkipCloudDraftsFor);
+	}
 }
 
 void History::applyCloudDraft(MsgId topicRootId, PeerId monoforumPeerId) {

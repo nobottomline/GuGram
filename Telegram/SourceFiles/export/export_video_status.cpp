@@ -1,10 +1,10 @@
 #include "export/export_video_status.h"
+#include "export/export_json_file.h"
 
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonArray>
 #include <QtCore/QDir>
-#include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 
 namespace Export {
@@ -100,12 +100,11 @@ VideoExportStates ImportVideoExportStates(
 		if (cancelled.load()) {
 			break;
 		}
-		auto file = QFile(QDir(folder).filePath(QStringLiteral("video-export.json")));
-		if (QFileInfo(folder).isSymLink() || QFileInfo(file).isSymLink()
-			|| !file.open(QIODevice::ReadOnly)) {
+		if (QFileInfo(folder).isSymLink()) {
 			continue;
 		}
-		const auto root = QJsonDocument::fromJson(file.readAll()).object();
+		const auto file = ReadJsonFile(QDir(folder).filePath(QStringLiteral("video-export.json")));
+		const auto root = QJsonDocument::fromJson(file.bytes).object();
 		const auto peer = root.value(QStringLiteral("peer")).toString();
 		auto valid = false;
 		const auto id = peer.toULongLong(&valid);

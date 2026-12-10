@@ -12,6 +12,10 @@
 #include <QtGui/QPainter>
 #include <cstdlib>
 
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif // Q_OS_UNIX
+
 using namespace Export;
 using State = VideoExportState;
 
@@ -115,8 +119,15 @@ int main(int argc, char **argv) {
 	const auto failedVideo = VideoFiles::Entry{ "999", "1", "42", "video.mp4", 3, "failed" };
 	failedManifest.entries.insert(VideoFiles::Key(failedVideo), failedVideo);
 	Require(VideoFiles::Write(failedFolder, failedManifest).isEmpty(), "save failed video receipt");
+#ifdef Q_OS_UNIX
+	const auto fifoFolder = QDir(parent).filePath("FIFO_888");
+	const auto fifo = QFile::encodeName(QDir(fifoFolder).filePath("video-export.json"));
+	Require(QDir().mkdir(fifoFolder) && ::mkfifo(fifo.constData(), 0600) == 0,
+		"place a writerless FIFO among status import candidates");
+#endif // Q_OS_UNIX
 	auto importCancelled = std::atomic<bool>(false);
 	const auto imported = ImportVideoExportStates(parent, "101", importCancelled);
+	Require(!imported.contains("888"), "ignore a non-regular manifest during status import");
 	Require(imported.value("123") == State::Complete, "import completed exports made by the older app");
 	Require(imported.value("456") == State::Cancelled, "import older cancelled exports");
 	Require(imported.value("789") == State::Paused, "never import an incomplete scan as completed");

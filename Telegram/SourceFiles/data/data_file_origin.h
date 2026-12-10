@@ -143,6 +143,14 @@ struct FileOriginCloudDraft {
 	}
 };
 
+struct FileOriginRichMessage {
+	FullMsgId id;
+
+	inline bool operator<(const FileOriginRichMessage &other) const {
+		return id < other.id;
+	}
+};
+
 struct FileOrigin {
 	using Variant = std::variant<
 		v::null_t,
@@ -158,6 +166,7 @@ struct FileOrigin {
 		FileOriginPremiumPreviews,
 		FileOriginWebPage,
 		FileOriginCloudDraft,
+		FileOriginRichMessage,
 		FileOriginStory>;
 
 	FileOrigin() = default;
@@ -184,6 +193,8 @@ struct FileOrigin {
 	FileOrigin(FileOriginWebPage data) : data(data) {
 	}
 	FileOrigin(FileOriginCloudDraft data) : data(data) {
+	}
+	FileOrigin(FileOriginRichMessage data) : data(data) {
 	}
 	FileOrigin(FileOriginStory data) : data(data) {
 	}

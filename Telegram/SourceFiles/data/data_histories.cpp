@@ -33,6 +33,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_element.h"
 #include "core/application.h"
 #include "apiwrap.h"
+#include "api/api_updates.h"
 
 namespace Data {
 namespace {
@@ -794,6 +795,7 @@ void Histories::deleteMessages(
 		bool revoke) {
 	sendRequest(history, RequestType::Delete, [=](Fn<void()> finish) {
 		const auto done = [=](const MTPmessages_AffectedMessages &result) {
+			session().updates().notifyHistoryChanged(history->peer->id);
 			session().api().applyAffectedMessages(history->peer, result);
 			finish();
 			history->requestChatListMessage();
@@ -863,17 +865,8 @@ void Histories::deleteAllMessages(
 				finish();
 			}).send();
 		} else {
-			using Flag = MTPmessages_DeleteHistory::Flag;
-			const auto flags = Flag(0)
-				| (justClear ? Flag::f_just_clear : Flag(0))
-				| (revoke ? Flag::f_revoke : Flag(0));
-			return session().api().request(MTPmessages_DeleteHistory(
-				MTP_flags(flags),
-				peer->input(),
-				MTP_int(0),
-				MTPint(), // min_date
-				MTPint() // max_date
-			)).done([=](const MTPmessages_AffectedHistory &result) {
+			return session().api().request(ApiWrap::DeleteHistoryRequest(
+				peer, justClear, revoke)).done([=](const MTPmessages_AffectedHistory &result) {
 				const auto offset = session().api().applyAffectedHistory(
 					peer,
 					result);
@@ -1111,6 +1104,10 @@ bool Histories::isCreatingTopic(
 		MsgId rootId) const {
 	const auto forum = history->asForum();
 	return forum && forum->creating(rootId);
+}
+
+bool Histories::CloudDraftWritesAllowed(not_null<History*> history) {
+	return history->session().api().cloudDraftWritesAllowed();
 }
 
 int Histories::sendPreparedMessage(

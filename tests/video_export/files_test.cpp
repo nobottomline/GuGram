@@ -1,4 +1,5 @@
 #include "export/export_video_files.h"
+#include "export/export_json_file.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
@@ -40,6 +41,21 @@ int main(int argc, char **argv) {
 	Require(temporary.isValid(), "temporary folder");
 	const auto folder = temporary.path();
 	const auto path = [&](const QString &name) { return QDir(folder).filePath(name); };
+	using Export::ReadJsonFile;
+	using ReadStatus = Export::JsonFileResult::Status;
+	const auto json = path("sample.json");
+	Require(ReadJsonFile(json).status == ReadStatus::Missing, "distinguish a missing JSON file");
+	Put(json, "{}");
+	const auto readJson = ReadJsonFile(json, 2);
+	Require(readJson.status == ReadStatus::Read && readJson.bytes == "{}", "read JSON at the byte limit");
+	Require(ReadJsonFile(json, 1).status == ReadStatus::TooLarge, "reject JSON over the byte limit");
+	Require(ReadJsonFile(folder).status == ReadStatus::NotRegular, "reject a directory");
+#ifdef Q_OS_UNIX
+	const auto jsonLink = path("sample-link.json");
+	Require(QFile::link(json, jsonLink) && ReadJsonFile(jsonLink).status == ReadStatus::NotRegular,
+		"reject a symlink even if it points to valid JSON");
+	Require(ReadJsonFile("/dev/null").status == ReadStatus::NotRegular, "reject a device");
+#endif // Q_OS_UNIX
 	auto entry = Entry{
 		"123", "456", "18446744073709551615", "", 3, "complete",
 	};
@@ -78,6 +94,19 @@ int main(int argc, char **argv) {
 	Require(!Complete(folder, entry), "detect truncated file");
 	Put(destination, "abc");
 	auto cancelled = std::atomic<bool>(false);
+	auto automated = Manifest{ "account", "123" };
+	automated.privateFiles = true;
+	Require(Read(folder, automated).isEmpty(), "read older manifest before retry");
+	Require(!automated.telegramDownloadsOnly && !Complete(folder, automated.entries[Key(entry)]),
+		"a manual or legacy hash does not let an automated job reuse a file");
+	manifest.privateFiles = manifest.telegramDownloadsOnly = true;
+	Require(Write(folder, manifest).isEmpty() && Read(folder, automated).isEmpty(),
+		"roundtrip the Telegram-only manifest");
+	Require(automated.telegramDownloadsOnly && Complete(folder, automated.entries[Key(entry)]),
+		"reuse a matching Telegram download from this folder");
+	Put(destination, "abd");
+	Require(!Complete(folder, automated.entries[Key(entry)]), "reject a changed automated download");
+	Put(destination, "abc");
 	const auto copy = path("copy.mp4");
 	Require(Copy(destination, copy, 3, cancelled, entry.sha256).isEmpty(), "copy duplicate to separate file");
 	Require(Get(copy) == "abc", "duplicate bytes preserved");
@@ -114,7 +143,18 @@ int main(int argc, char **argv) {
 	manifest.entries[Key(entry)] = malicious;
 	Require(Write(folder, manifest).isEmpty(), "write drive fixture");
 	Require(!Read(folder, read).isEmpty(), "reject Windows drive-relative paths");
-	Put(path("video-export.json"), "invalid json");
+	const auto manifestPath = path("video-export.json");
+	Put(manifestPath, "invalid json");
 	Require(!Read(folder, read).isEmpty(), "reject corrupt manifest");
+	{
+		auto oversized = QFile(manifestPath);
+		Require(oversized.open(QIODevice::ReadWrite)
+			&& oversized.resize(kManifestMaxBytes + 1), "create oversize fixture");
+	}
+	Require(Read(folder, read) == ManifestTooLargeError(), "reject oversize read");
+	Put(manifestPath, "prior manifest");
+	manifest.title = QString(kManifestMaxBytes, 'a');
+	Require(Write(folder, manifest) == ManifestTooLargeError(), "reject oversize write");
+	Require(Get(manifestPath) == "prior manifest", "oversize write preserves the prior manifest");
 	QTextStream(stdout) << "Video export file integrity, crash recovery, duplicates, cancellation and collision checks passed.\n";
 }

@@ -86,6 +86,7 @@ struct ColorIndicesCompressed;
 
 namespace Export {
 class VideoManager;
+class Automation;
 } // namespace Export
 
 namespace Main {
@@ -197,6 +198,9 @@ public:
 		return *_sendProgressManager;
 	}
 	[[nodiscard]] Export::VideoManager &videoExports();
+	[[nodiscard]] Export::Automation *automation() const {
+		return _automation.get();
+	}
 	[[nodiscard]] Export::VideoManager *videoExportsIfExists() const {
 		return _videoExports.get();
 	}
@@ -377,6 +381,7 @@ private:
 	TimeId _tmpPasswordValidUntil = 0;
 
 	std::unique_ptr<Export::VideoManager> _videoExports;
+	std::unique_ptr<Export::Automation> _automation;
 	rpl::lifetime _lifetime;
 
 };

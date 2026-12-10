@@ -1283,6 +1283,19 @@ void Account::unregisterDraftSource(
 	}
 }
 
+std::optional<MessageDraft> Account::draftFromSource(
+		not_null<History*> history,
+		Data::DraftKey key) const {
+	const auto i = _draftSources.find(history);
+	if (i != _draftSources.end()) {
+		const auto source = i->second.find(key);
+		if (source != i->second.end()) {
+			return source->second.draft();
+		}
+	}
+	return std::nullopt;
+}
+
 void Account::writeDrafts(not_null<History*> history) {
 	const auto peerId = history->peer->id;
 	const auto &map = history->draftsMap();

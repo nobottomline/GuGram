@@ -167,6 +167,8 @@ public:
 	void clearModifyRequest(const QString &key);
 
 	void saveCurrentDraftToCloud();
+	[[nodiscard]] bool cloudDraftWritesAllowed() const;
+	void cancelCloudDraftSaves();
 	mtpRequestId saveDraftToCloud(
 		not_null<Data::Thread*> thread,
 		const Data::Draft &draft,
@@ -304,6 +306,18 @@ public:
 
 	void clearHistory(not_null<PeerData*> peer, bool revoke);
 	void deleteConversation(not_null<PeerData*> peer, bool revoke);
+	enum class ConversationDeleteStep { GroupLeave, History };
+	enum class ConversationDeleteResult { Done, GroupLeft, MoreHistory, Failed };
+	mtpRequestId deleteConversationStep(
+		not_null<PeerData*> peer,
+		ConversationDeleteStep step,
+		int maxId,
+		Fn<void(ConversationDeleteResult, const MTP::Error *)> callback);
+	[[nodiscard]] static MTPmessages_DeleteHistory DeleteHistoryRequest(
+		not_null<PeerData*> peer,
+		bool justClear,
+		bool revoke,
+		int maxId = 0);
 
 	bool isQuitPrevent();
 
@@ -607,6 +621,9 @@ private:
 		bool justClear,
 		bool revoke,
 		int retries);
+	int applyAffectedHistoryPts(
+		PeerData *peer,
+		const MTPmessages_AffectedHistory &result) const;
 	void applyAffectedMessages(
 		const MTPmessages_AffectedMessages &result) const;
 

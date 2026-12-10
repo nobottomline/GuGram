@@ -12,6 +12,8 @@
 namespace Export::VideoFiles {
 namespace {
 
+constexpr auto kPrivateFile = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+
 QString ManifestPath(const QString &folder) {
 	return QDir(folder).filePath(QStringLiteral("video-export.json"));
 }
@@ -66,12 +68,11 @@ QString ChatFolder(
 	const auto name = SafeName(title) + '_' + peer;
 	const auto legacy = QDir(parent).filePath(name);
 	const auto belongs = [&](const QString &folder) {
-		auto file = QFile(ManifestPath(folder));
-		if (QFileInfo(folder).isSymLink() || QFileInfo(file).isSymLink()
-			|| !file.open(QIODevice::ReadOnly)) {
+		if (QFileInfo(folder).isSymLink()) {
 			return false;
 		}
-		const auto root = QJsonDocument::fromJson(file.readAll()).object();
+		const auto file = ReadJsonFile(ManifestPath(folder), kManifestMaxBytes);
+		const auto root = QJsonDocument::fromJson(file.bytes).object();
 		return root.value(QStringLiteral("schema")).toInt() == 1
 			&& root.value(QStringLiteral("account")).toString() == account
 			&& root.value(QStringLiteral("peer")).toString() == peer;
@@ -100,26 +101,35 @@ QString ChatFolder(
 	return QDir(accountFolder).filePath(name);
 }
 
+QString ManifestTooLargeError() {
+	return QStringLiteral("The export manifest exceeds 64 MiB.");
+}
+
 QString Read(const QString &folder, Manifest &manifest) {
-	auto file = QFile(ManifestPath(folder));
-	if (QFileInfo(file).isSymLink()) {
-		return QStringLiteral("The export manifest must not be a symbolic link.");
-	}
-	if (!file.exists()) {
+	const auto file = ReadJsonFile(ManifestPath(folder), kManifestMaxBytes);
+	switch (file.status) {
+	case JsonFileResult::Status::Missing:
 		return {};
-	}
-	if (!file.open(QIODevice::ReadOnly)) {
-		return file.errorString();
+	case JsonFileResult::Status::NotRegular:
+		return QStringLiteral("The export manifest must be a regular file.");
+	case JsonFileResult::Status::TooLarge:
+		return ManifestTooLargeError();
+	case JsonFileResult::Status::Unreadable:
+		return QStringLiteral("Could not read the export manifest.");
+	case JsonFileResult::Status::Read:
+		break;
 	}
 	auto error = QJsonParseError();
-	const auto json = QJsonDocument::fromJson(file.readAll(), &error);
+	const auto json = QJsonDocument::fromJson(file.bytes, &error);
 	const auto root = json.object();
 	if (error.error != QJsonParseError::NoError
 		|| root.value(QStringLiteral("schema")).toInt() != 1
 		|| root.value(QStringLiteral("account")).toString() != manifest.account
-		|| root.value(QStringLiteral("peer")).toString() != manifest.peer) {
+		|| root.value(QStringLiteral("peer")).toString() != manifest.peer
+		|| !root.value(QStringLiteral("videos")).isArray()) {
 		return QStringLiteral("The export manifest is invalid or belongs to another account/chat.");
 	}
+	auto entries = QMap<QString, Entry>();
 	for (const auto value : root.value(QStringLiteral("videos")).toArray()) {
 		const auto object = value.toObject();
 		auto entry = Entry{
@@ -132,10 +142,20 @@ QString Read(const QString &folder, Manifest &manifest) {
 			object.value(QStringLiteral("error")).toString(),
 			object.value(QStringLiteral("sha256")).toString(),
 		};
-		if (!ValidName(entry.name) || entry.size <= 0) {
+		const auto key = Key(entry);
+		if (!ValidName(entry.name) || entry.size <= 0 || entries.contains(key)) {
 			return QStringLiteral("The export manifest contains an invalid file.");
 		}
-		manifest.entries.insert(Key(entry), std::move(entry));
+		entries.insert(key, std::move(entry));
+	}
+	manifest.entries = std::move(entries);
+	manifest.scanComplete = root.value(QStringLiteral("scan_complete")) == QJsonValue(true);
+	manifest.unavailable = root.value(QStringLiteral("unavailable_media")).toInt(-1);
+	manifest.telegramDownloadsOnly = root.value(QStringLiteral("telegram_downloads_only")) == QJsonValue(true);
+	if (manifest.privateFiles && !manifest.telegramDownloadsOnly) {
+		for (auto &entry : manifest.entries) {
+			entry.sha256.clear();
+		}
 	}
 	return {};
 }
@@ -154,7 +174,7 @@ QString Write(const QString &folder, const Manifest &manifest) {
 			{ QStringLiteral("sha256"), entry.sha256 },
 		});
 	}
-	const auto root = QJsonObject{
+	auto root = QJsonObject{
 		{ QStringLiteral("schema"), 1 },
 		{ QStringLiteral("account"), manifest.account },
 		{ QStringLiteral("peer"), manifest.peer },
@@ -164,12 +184,20 @@ QString Write(const QString &folder, const Manifest &manifest) {
 		{ QStringLiteral("unavailable_media"), manifest.unavailable },
 		{ QStringLiteral("videos"), videos },
 	};
+	if (manifest.telegramDownloadsOnly) {
+		root.insert(QStringLiteral("telegram_downloads_only"), true);
+	}
 	auto file = QSaveFile(ManifestPath(folder));
 	if (QFileInfo(file.fileName()).isSymLink()) {
 		return QStringLiteral("The export manifest must not be a symbolic link.");
 	}
-	const auto bytes = QJsonDocument(root).toJson();
+	const auto bytes = QJsonDocument(root).toJson(manifest.privateFiles
+		? QJsonDocument::Compact : QJsonDocument::Indented);
+	if (bytes.size() > kManifestMaxBytes) {
+		return ManifestTooLargeError();
+	}
 	if (!file.open(QIODevice::WriteOnly)
+		|| (manifest.privateFiles && !file.setPermissions(kPrivateFile))
 		|| file.write(bytes) != bytes.size()
 		|| !file.commit()) {
 		return file.errorString();
@@ -215,7 +243,8 @@ QString Copy(
 		const QString &destination,
 		qint64 size,
 		const std::atomic<bool> &cancelled,
-		const QString &expectedSha256) {
+		const QString &expectedSha256,
+		bool privateFile) {
 	if (QFileInfo::exists(destination)) {
 		return QStringLiteral("Destination already exists; it was not overwritten.");
 	}
@@ -224,7 +253,8 @@ QString Copy(
 	if (!input.open(QIODevice::ReadOnly) || input.size() != size) {
 		return QStringLiteral("The reusable file is missing or incomplete.");
 	}
-	if (!output.open(QIODevice::WriteOnly)) {
+	if (!output.open(QIODevice::WriteOnly)
+		|| (privateFile && !output.setPermissions(kPrivateFile))) {
 		return output.errorString();
 	}
 	auto copied = qint64(0);
@@ -256,7 +286,8 @@ QString Copy(
 QString Publish(
 		const QString &partial,
 		const QString &destination,
-		qint64 size) {
+		qint64 size,
+		bool privateFile) {
 	const auto info = QFileInfo(partial);
 	if (!info.isFile() || info.isSymLink() || info.size() != size) {
 		return QStringLiteral("The downloaded file is incomplete.");
@@ -264,7 +295,8 @@ QString Publish(
 	if (QFileInfo::exists(destination)) {
 		return QStringLiteral("Destination already exists; it was not overwritten.");
 	}
-	if (!QFile::rename(partial, destination)) {
+	if ((privateFile && !QFile::setPermissions(partial, kPrivateFile))
+		|| !QFile::rename(partial, destination)) {
 		return QStringLiteral("Could not publish the downloaded file.");
 	}
 	return {};

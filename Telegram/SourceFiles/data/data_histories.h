@@ -125,11 +125,19 @@ public:
 	struct ReplyToPlaceholder {
 	};
 	template <typename RequestType, typename ...Args>
-	static auto PrepareMessage(const Args &...args)
-	-> Fn<Histories::PreparedMessage(not_null<History*>, FullReplyTo)> {
-		return [=](not_null<History*> history, FullReplyTo replyTo)
-		-> RequestType {
-			return { ReplaceReplyIds(history, args, replyTo)... };
+	static auto PrepareMessage(
+		MTPflags<typename RequestType::Flags> flags,
+		const Args &...args
+	) -> Fn<Histories::PreparedMessage(not_null<History*>, FullReplyTo)> {
+		return [=](not_null<History*> history, FullReplyTo replyTo) -> RequestType {
+			using Flag = typename RequestType::Flag;
+			auto current = flags.v;
+			if constexpr (requires { Flag::f_clear_draft; }) {
+				if ((current & Flag::f_clear_draft) && !CloudDraftWritesAllowed(history)) {
+					current &= ~Flag::f_clear_draft;
+				}
+			}
+			return { MTP_flags(current), ReplaceReplyIds(history, args, replyTo)... };
 		};
 	}
 
@@ -142,6 +150,8 @@ public:
 		MsgId replyToId) const;
 
 private:
+	static bool CloudDraftWritesAllowed(not_null<History*> history);
+
 	struct PostponedHistoryRequest {
 		Fn<mtpRequestId(Fn<void()> finish)> generator;
 	};

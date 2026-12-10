@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_drafts.h"
 
+#include "export/export_automation.h"
+
 #include "api/api_text_entities.h"
 #include "ui/widgets/fields/input_field.h"
 #include "chat_helpers/message_field.h"
@@ -106,7 +108,15 @@ void ApplyPeerCloudDraft(
 		const MTPDdraftMessage &draft) {
 	const auto history = session->data().history(peerId);
 	const auto date = draft.vdate().v;
+	const auto automation = (!topicRootId && !monoforumPeerId)
+		? session->automation() : nullptr;
+	if (automation) {
+		automation->cloudDraftChanged(peerId, date, qs(draft.vmessage()));
+	}
 	if (history->skipCloudDraftUpdate(topicRootId, monoforumPeerId, date)) {
+		if (automation) {
+			automation->cloudDraftSkipped(peerId);
+		}
 		return;
 	}
 	const auto richMessage = draft.vrich_message()
@@ -178,6 +188,11 @@ void ClearPeerCloudDraft(
 		TimeId date) {
 	const auto history = session->data().history(peerId);
 	if (history->skipCloudDraftUpdate(topicRootId, monoforumPeerId, date)) {
+		if (!topicRootId && !monoforumPeerId) {
+			if (const auto automation = session->automation()) {
+				automation->cloudDraftSkipped(peerId);
+			}
+		}
 		return;
 	}
 

@@ -117,6 +117,7 @@ PRIVATE
     api/api_blocked_peers.h
     api/api_bot.cpp
     api/api_bot.h
+    api/api_channel_difference.h
     api/api_chat_filters.cpp
     api/api_chat_filters.h
     api/api_chat_filters_remove_manager.cpp
@@ -900,8 +901,19 @@ PRIVATE
     editor/video/video_timeline.cpp
     editor/video/video_timeline.h
     export/export_manager.cpp
+    export/export_automation.cpp
+    export/export_automation.h
+    export/export_automation_disk.cpp
+    export/export_automation_disk.h
+    export/export_automation_data.cpp
+    export/export_automation_data.h
+    export/export_json_file.cpp
+    export/export_json_file.h
     export/export_video_manager.cpp
     export/export_video_manager.h
+    export/export_video_extended_media.h
+    export/export_video_rich.cpp
+    export/export_video_rich.h
     export/export_video_files.cpp
     export/export_video_files.h
     export/export_video_status.cpp

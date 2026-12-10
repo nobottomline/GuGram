@@ -510,6 +510,9 @@ public:
 	void ptsSetRequesting(bool isRequesting) {
 		return _ptsWaiter.setRequesting(isRequesting);
 	}
+	void ptsFinishDifference() {
+		_ptsWaiter.finishDifference(this);
+	}
 	// < 0 - not waiting
 	void ptsSetWaitingForShortPoll(int32 ms) {
 		return _ptsWaiter.setWaitingForShortPoll(this, ms);

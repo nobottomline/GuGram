@@ -144,6 +144,7 @@ void WebpageResolver::request(const QString &link, bool force) {
 			&& page->pendingTill < base::unixtime::now()) {
 			page->pendingTill = 0;
 			page->failed = true;
+			_session->data().notifyWebPageUpdateDelayed(page);
 		}
 		_cache.emplace(link, page->failed ? nullptr : page.get());
 		_resolved.fire_copy(link);

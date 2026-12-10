@@ -1,11 +1,15 @@
 #pragma once
 
+#include "export/export_json_file.h"
+
 #include <QtCore/QString>
 #include <QtCore/QJsonObject>
 #include <QtCore/QMap>
 #include <atomic>
 
 namespace Export::VideoFiles {
+
+inline constexpr auto kManifestMaxBytes = kJsonFileMaxBytes;
 
 struct Entry {
 	QString peer;
@@ -26,6 +30,8 @@ struct Manifest {
 	bool scanComplete = false;
 	int unavailable = 0;
 	QMap<QString, Entry> entries;
+	bool privateFiles = false;
+	bool telegramDownloadsOnly = false;
 };
 
 QString Key(const Entry &entry);
@@ -36,6 +42,7 @@ QString ChatFolder(
 	const QString &account,
 	const QString &peer,
 	const QString &title);
+QString ManifestTooLargeError();
 QString Read(const QString &folder, Manifest &manifest);
 QString Write(const QString &folder, const Manifest &manifest);
 bool Complete(
@@ -48,7 +55,12 @@ QString Copy(
 	const QString &destination,
 	qint64 size,
 	const std::atomic<bool> &cancelled,
-	const QString &expectedSha256 = {});
-QString Publish(const QString &partial, const QString &destination, qint64 size);
+	const QString &expectedSha256 = {},
+	bool privateFile = false);
+QString Publish(
+	const QString &partial,
+	const QString &destination,
+	qint64 size,
+	bool privateFile = false);
 
 } // namespace Export::VideoFiles

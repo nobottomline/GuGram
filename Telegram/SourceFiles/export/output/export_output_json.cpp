@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "export/output/export_output_json.h"
 
+#include "export/export_json_file.h"
 #include "export/output/export_output_result.h"
 #include "export/data/export_data_types.h"
 #include "core/utils.h"
@@ -2781,18 +2782,19 @@ Result JsonWriter::writeOtherData(const Data::File &data) {
 	Expects(data.skipReason == Data::File::SkipReason::None);
 	Expects(!data.relativePath.isEmpty());
 
-	QFile f(pathWithRelativePath(data.relativePath));
-	if (!f.open(QIODevice::ReadOnly)) {
-		return Result(Result::Type::FatalError, f.fileName());
+	const auto filePath = pathWithRelativePath(data.relativePath);
+	const auto file = ReadJsonFile(filePath);
+	if (file.status != JsonFileResult::Status::Read) {
+		return Result(Result::Type::FatalError, filePath);
 	}
-	const auto content = f.readAll();
+	const auto &content = file.bytes;
 	if (content.isEmpty()) {
 		return Result::Success();
 	}
 	auto error = QJsonParseError{ 0, QJsonParseError::NoError };
 	const auto document = QJsonDocument::fromJson(content, &error);
 	if (error.error != QJsonParseError::NoError) {
-		return Result(Result::Type::FatalError, f.fileName());
+		return Result(Result::Type::FatalError, filePath);
 	}
 	auto block = prepareObjectItemStart("other_data");
 	Fn<void(const QJsonObject &data)> pushObject;

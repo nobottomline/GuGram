@@ -7,6 +7,9 @@ through the Mac App Store is a separate codebase and has a different interface.
 
 ## Usage
 
+For unattended exports started by a draft, Saved Messages or the ingest service CLI,
+see [GuGram video automation](automation.md).
+
 1. Open a chat's menu and select **Download all chat videos**.
 2. Choose or create a parent folder in the directory picker. New exports use
    `account_<account ID>/<chat name>_<peer ID>` below that folder. Existing
@@ -82,10 +85,44 @@ not start network work.
 - The session owns the manager. Exports outlive chat navigation and the queue
   window. Logout and session destruction cancel requests before clearing data.
   Active exports prevent automatic app suspension; the display can still sleep.
-- Normal history requests cover ordinary video attachments, video documents,
-  video messages, albums, and available paid-media documents. Migrated group
-  history is traversed separately. The exporter does not depend on loaded UI
-  messages or a takeout session, which the standard singleton exporter uses.
+- History scans use the same traversal for manual exports, automated exports,
+  and final verification. The following video sources are covered in the current TL schema.
+  - Primary and alternate video documents, round videos, albums and Live Photo video documents.
+  - Poll attachments, answer media, solution media and answer service messages.
+    If history only contains partial or undisclosed quiz results, the scanner
+    requests full results by message ID without voting. A solution that remains
+    hidden or incomplete blocks automation. A nested quiz with unavailable
+    results has no independent message ID to refresh and also blocks automation.
+  - Paid and invoice media, quoted reply media, game documents, and embedded story media and music documents.
+  - Formatted messages and web previews, including cached pages and video documents in their attributes.
+  - Documents carried by themes, wallpapers, bot apps and gifts, when their metadata identifies them as video.
+- The current TL `MessageAction` constructors that can carry video or a
+  document are traversed as follows:
+  - `messageActionChatEditPhoto` and `messageActionSuggestProfilePhoto`
+    carry a `Photo`. `messageActionRequestedPeerSentMe` can carry a photo per
+    requested peer. `messageActionBotAllowed` can carry both a photo and a
+    document inside its bot app.
+  - `messageActionSetChatWallPaper` carries a wallpaper document.
+    `messageActionSetChatTheme` can carry wallpaper or gift documents through
+    a unique-gift theme.
+  - `messageActionStarGift`, `messageActionStarGiftUnique`,
+    `messageActionStarGiftPurchaseOffer` and
+    `messageActionStarGiftPurchaseOfferDeclined` carry gift stickers or model
+    and pattern documents.
+  - `messageActionPollAppendAnswer` and `messageActionPollDeleteAnswer`
+    carry the answer's optional media.
+  - A service photo's `videoSize` rendition can be the video attachment
+    itself. It is counted as unavailable because the document-only receipt
+    format cannot represent it. Emoji and sticker markup in `video_sizes`
+    are artwork references, not video bytes. Passport actions refer to encrypted
+    identity scans, not chat video documents. Call actions describe calls and
+    do not contain recordings.
+- The exporter fetches full formatted messages when history provides only
+  previews and traverses migrated group history separately. It flags known
+  video previews without a downloadable document and media whose type cannot
+  be established. Document video thumbnails, call streams, external embeds,
+  and links to other posts are not downloaded. History scans do not depend on loaded UI messages or the
+  standard exporter's takeout session.
 - Requests paginate by decreasing message ID, continue until an empty page, and
   reject non-advancing responses. The first page supplies each source's snapshot
   upper bound. Two scans and three file operations run concurrently at most.
@@ -111,6 +148,8 @@ not start network work.
   avoiding JSON floating-point precision loss. Relative filename validation
   rejects traversal, symbolic links, and Windows drive-relative names. A folder
   lock prevents simultaneous exporters from sharing the same destination.
+  Manifest reads, including folder discovery and status import, accept only
+  regular files up to 64 MiB. A named pipe is never treated as a manifest.
 - Flood waits respect the server's delay. Other history/download failures have
   bounded retries. A failed video does not stop downloads of other videos.
 - Pause/cancel retains completed files. An in-flight video restarts from the

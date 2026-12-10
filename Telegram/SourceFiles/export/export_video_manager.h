@@ -10,6 +10,17 @@ class Session;
 class PeerData;
 
 namespace Export {
+namespace AutomationData {
+class ChannelScanVersion;
+} // namespace AutomationData
+
+enum class AutomationStart { Started, Busy, ManualConflict };
+
+enum class AutomationExport {
+	Running, Complete, Changed, UnstableSnapshot,
+	AccessLost, QuizIncomplete, PartialWebPage, MutablePoll, AmbiguousDocument, ScanFailed, WaitExpired,
+	Failed, ManifestTooLarge,
+};
 
 class VideoManager final {
 public:
@@ -17,6 +28,21 @@ public:
 	~VideoManager();
 	void chooseFolder(not_null<PeerData*> peer);
 	void show();
+	[[nodiscard]] AutomationStart startAutomation(
+		not_null<PeerData*> peer,
+		const QString &folder,
+		bool rescan,
+		bool partialHistory);
+	[[nodiscard]] bool automationFoundStoryAttachment(const QString &folder) const;
+	[[nodiscard]] bool manualExportOwns(const QString &folder) const;
+	void stopAutomation(const QString &folder);
+	void setAutomationAttention(
+		not_null<PeerData*> peer, const QString &folder, const QString &detail);
+	[[nodiscard]] AutomationExport automationResult(
+		const QString &folder,
+		int &maxId,
+		AutomationData::ChannelScanVersion &channelVersion,
+		QString *waitFailure = nullptr) const;
 	[[nodiscard]] VideoExportState state(not_null<PeerData*> peer) const;
 	[[nodiscard]] static QString StateText(VideoExportState state);
 

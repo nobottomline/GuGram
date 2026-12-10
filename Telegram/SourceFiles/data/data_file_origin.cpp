@@ -54,6 +54,9 @@ struct FileReferenceAccumulator {
 		}, [&](const MTPDwallPaperNoFile &data) {
 		});
 	}
+	void push(const MTPThemeSettings &data) {
+		push(data.data().vwallpaper());
+	}
 	void push(const MTPTheme &data) {
 		push(data.data().vdocument());
 	}
@@ -62,6 +65,7 @@ struct FileReferenceAccumulator {
 			push(data.vstory());
 		}, [&](const MTPDwebPageAttributeTheme &data) {
 			push(data.vdocuments());
+			push(data.vsettings());
 		}, [&](const MTPDwebPageAttributeStickerSet &data) {
 			push(data.vstickers());
 		}, [&](const MTPDwebPageAttributeUniqueStarGift &data) {
@@ -110,9 +114,16 @@ struct FileReferenceAccumulator {
 			push(data.vmedia());
 		});
 	}
+	void push(const MTPPollAnswer &data) {
+		data.match([&](const MTPDpollAnswer &data) {
+			push(data.vmedia());
+		}, [](const auto &) {
+		});
+	}
 	void push(const MTPMessageMedia &data) {
 		data.match([&](const MTPDmessageMediaPhoto &data) {
 			push(data.vphoto());
+			push(data.vvideo());
 		}, [&](const MTPDmessageMediaDocument &data) {
 			push(data.vdocument());
 			push(data.vvideo_cover());
@@ -127,13 +138,10 @@ struct FileReferenceAccumulator {
 			push(data.vextended_media());
 		}, [&](const MTPDmessageMediaPoll &data) {
 			push(data.vattached_media());
-			for (const auto &answer : data.vpoll().data().vanswers().v) {
-				answer.match([&](const MTPDpollAnswer &a) {
-					push(a.vmedia());
-				}, [](const auto &) {
-				});
-			}
+			push(data.vpoll().data().vanswers());
 			push(data.vresults().data().vsolution_media());
+		}, [&](const MTPDmessageMediaStory &data) {
+			push(data.vstory());
 		}, [](const auto &data) {
 		});
 	}
@@ -167,9 +175,24 @@ struct FileReferenceAccumulator {
 				push(data.vphoto());
 			}, [&](const MTPDmessageActionSuggestProfilePhoto &data) {
 				push(data.vphoto());
-			}, [&](const MTPDmessageActionSetChatWallPaper &data) {
-				push(data.vwallpaper());
-			}, [](const auto &data) {
+			}, [&](const MTPDmessageActionBotAllowed &data) {
+				if (const auto app = data.vapp(); app && app->type() == mtpc_botApp) {
+					push(app->c_botApp().vdocument());
+				}
+			}, [&](const MTPDmessageActionSetChatTheme &data) {
+				if (data.vtheme().type() == mtpc_chatThemeUniqueGift) {
+					const auto &theme = data.vtheme().c_chatThemeUniqueGift();
+					push(theme.vgift());
+					push(theme.vtheme_settings());
+				}
+			}, [&](const auto &data) {
+				if constexpr (requires { data.vwallpaper(); }) {
+					push(data.vwallpaper());
+				} else if constexpr (requires { data.vgift(); }) {
+					push(data.vgift());
+				} else if constexpr (requires { data.vanswer(); }) {
+					push(data.vanswer());
+				}
 			});
 			push(data.vreply_to());
 		}, [](const MTPDmessageEmpty &data) {
@@ -178,6 +201,7 @@ struct FileReferenceAccumulator {
 	void push(const MTPStoryItem &data) {
 		data.match([&](const MTPDstoryItem &data) {
 			push(data.vmedia());
+			push(data.vmusic());
 		}, [](const MTPDstoryItemDeleted &) {
 		}, [](const MTPDstoryItemSkipped &) {
 		});

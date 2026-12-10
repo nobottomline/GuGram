@@ -1,11 +1,17 @@
 #include "export/export_video_manager.h"
 
+#include "apiwrap.h"
+#include "api/api_updates.h"
+#include "export/export_automation_disk.h"
+#include "export/export_video_extended_media.h"
 #include "export/export_video_files.h"
+#include "export/export_video_rich.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
 #include "data/data_session.h"
 #include "data/data_peer.h"
 #include "data/data_chat.h"
+#include "data/data_channel.h"
 #include "data/data_user.h"
 #include "history/history.h"
 #include "data/data_document.h"
@@ -23,7 +29,9 @@
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFileInfo>
+#include <QtCore/QHash>
 #include <QtCore/QLockFile>
+#include <QtCore/QQueue>
 #include <QtCore/QStorageInfo>
 #include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
@@ -39,6 +47,8 @@
 #include <QtWidgets/QTableWidget>
 #include <QtWidgets/QVBoxLayout>
 
+#include <utility>
+
 namespace Export {
 namespace {
 
@@ -46,6 +56,334 @@ constexpr auto kParallelDownloads = 3;
 constexpr auto kParallelScans = 2;
 constexpr auto kPageSize = 100;
 constexpr auto kMaxAttempts = 3;
+constexpr auto kDownloadTimeout = QStringView(u"Telegram stopped sending video data.");
+
+qint64 ScanFloodDelay(const MTP::Error &error) {
+	return MTP::IsFloodError(error)
+		? std::max(1, error.type().section('_', -1).toInt()) * qint64(1000)
+		: 0;
+}
+
+template <typename Block>
+void CollectRichReferences(const Block &block, QList<VideoRich::Reference> &references) {
+	block.match([&](const auto &data) {
+		if constexpr (requires { data.vvideo_id(); }) {
+			references.push_back({ data.vvideo_id().v, true });
+		} else if constexpr (requires { data.vdocument_id(); }) {
+			references.push_back({ data.vdocument_id().v });
+		} else if constexpr (MTPDpageBlockUnsupported::Is<decltype(data)>()) {
+			references.push_back({ 0, true });
+		} else if constexpr (requires { data.vcover(); }) {
+			CollectRichReferences(data.vcover(), references);
+		} else if constexpr (requires { data.vblocks(); }) {
+			for (const auto &child : data.vblocks().v) {
+				CollectRichReferences(child, references);
+			}
+		} else if constexpr (requires { data.vitems(); }) {
+			for (const auto &child : data.vitems().v) {
+				CollectRichReferences(child, references);
+			}
+		}
+	});
+}
+
+template <typename Document>
+VideoRich::Kind DescribeDocumentKind(const Document &data, bool automation) {
+	auto filenames = QStringList();
+	auto videoAttribute = false;
+	for (const auto &attribute : data.vattributes().v) {
+		if (attribute.type() == mtpc_documentAttributeVideo) {
+			videoAttribute = true;
+			break;
+		} else if (automation && attribute.type() == mtpc_documentAttributeFilename) {
+			filenames.push_back(qs(attribute.c_documentAttributeFilename().vfile_name()));
+		}
+	}
+	return VideoRich::DocumentKind(qs(data.vmime_type()), filenames, videoAttribute, automation);
+}
+
+VideoRich::Document DescribeDocument(const MTPDocument &document, bool automation) {
+	return document.match([&](const MTPDdocument &data) {
+		return VideoRich::Document{ data.vid().v, DescribeDocumentKind(data, automation) };
+	}, [](const MTPDdocumentEmpty &data) {
+		return VideoRich::Document{ data.vid().v };
+	});
+}
+
+VideoRich::Selection SelectPageVideos(
+		const QVector<MTPDocument> &documents,
+		const QVector<MTPPageBlock> &blocks,
+		bool automation) {
+	auto entries = QList<VideoRich::Document>();
+	entries.reserve(documents.size());
+	for (const auto &entry : documents) {
+		entries.push_back(DescribeDocument(entry, automation));
+	}
+	auto references = QList<VideoRich::Reference>();
+	for (const auto &block : blocks) {
+		CollectRichReferences(block, references);
+	}
+	return VideoRich::Select(entries, references);
+}
+
+bool CompleteQuizSolution(const MTPDpollResults &results) {
+	const auto media = results.vsolution_media();
+	if (media && media->type() == mtpc_messageMediaEmpty) {
+		return false;
+	}
+	const auto correct = results.vresults();
+	return AutomationData::QuizSolutionComplete(
+		results.is_min(),
+		bool(media),
+		bool(results.vsolution()),
+		correct && ranges::any_of(correct->v, [](const auto &answer) {
+			return answer.data().is_correct();
+		}));
+}
+
+// Walk only media carried by this message, including nested TL attachments.
+// References to another post and external embeds are not downloadable documents.
+struct MessageVideoMedia {
+	bool automation = false;
+	Fn<void(const MTPDocument &, bool, bool)> document;
+	Fn<void()> unavailable;
+	Fn<bool()> storyAttached;
+	Fn<bool()> partialWebPage;
+	Fn<void(AutomationExport)> block;
+	Fn<void(quint64, bool, bool)> unresolvedQuiz;
+
+	template <typename Type>
+	void scan(const tl::conditional<Type> &value, bool restricted) {
+		if (value) {
+			scan(*value, restricted);
+		}
+	}
+	template <typename Type>
+	void scan(const MTPVector<Type> &list, bool restricted) {
+		for (const auto &item : list.v) {
+			scan(item, restricted);
+		}
+	}
+	void scan(const MTPDocument &value, bool restricted, bool expected = false) {
+		document(value, restricted, expected);
+	}
+	void scan(const MTPPhoto &value, bool) {
+		// Motion photos in service actions are the attachment itself, not
+		// document thumbnails. This exporter only has document receipts.
+		if (value.type() == mtpc_photoEmpty) {
+			unavailable();
+		} else if (const auto sizes = value.c_photo().vvideo_sizes();
+			sizes && ranges::any_of(sizes->v, [](const auto &size) {
+				return size.type() == mtpc_videoSize;
+			})) {
+			unavailable();
+		}
+	}
+	void scan(const MTPRequestedPeer &value, bool restricted) {
+		value.match([&](const auto &data) {
+			scan(data.vphoto(), restricted);
+		});
+	}
+	bool blockMutablePoll(const MTPDpoll &poll) {
+		if (!automation || !AutomationData::MutablePollAttachments(
+				poll.is_open_answers(),
+				poll.is_closed(),
+				ranges::any_of(poll.vanswers().v, [](const auto &answer) {
+					return answer.type() == mtpc_pollAnswer && bool(answer.c_pollAnswer().vmedia());
+				}))) {
+			return false;
+		}
+		block(AutomationExport::MutablePoll);
+		return true;
+	}
+	void scan(const MTPMessageMedia &value, bool restricted, bool canReloadQuiz = false) {
+		value.match([&](const MTPDmessageMediaPhoto &data) {
+			if (const auto video = data.vvideo()) {
+				scan(*video, restricted || bool(data.vttl_seconds()), true);
+			} else if (data.is_live_photo()) {
+				unavailable();
+			} else {
+				scan(data.vphoto(), restricted);
+			}
+		}, [&](const MTPDmessageMediaDocument &data) {
+			const auto expected = data.is_video() || data.is_round();
+			const auto protectedMedia = restricted || bool(data.vttl_seconds());
+			if (const auto value = data.vdocument()) {
+				if (expected || !data.is_voice() || value->type() != mtpc_documentEmpty) {
+					scan(*value, protectedMedia, expected);
+				}
+			} else if (!data.is_voice()) {
+				unavailable();
+			}
+			if (const auto alternatives = data.valt_documents()) {
+				for (const auto &document : alternatives->v) {
+					scan(document, protectedMedia, expected);
+				}
+			}
+		}, [&](const MTPDmessageMediaPoll &data) {
+			const auto &poll = data.vpoll().data();
+			if (blockMutablePoll(poll)) {
+				return;
+			}
+			const auto &results = data.vresults().data();
+			scan(data.vattached_media(), restricted);
+			scan(poll.vanswers(), restricted);
+			if (!poll.is_quiz() || CompleteQuizSolution(results)) {
+				scan(results.vsolution_media(), restricted);
+			} else {
+				if (!canReloadQuiz) {
+					scan(results.vsolution_media(), restricted);
+				}
+				unresolvedQuiz(poll.vid().v, restricted, canReloadQuiz);
+			}
+		}, [&](const MTPDmessageMediaInvoice &data) {
+			scan(data.vextended_media(), restricted);
+			if (const auto photo = data.vphoto()) {
+				photo->match([&](const auto &web) {
+					const auto kind = DescribeDocumentKind(web, automation);
+					if (kind == VideoRich::Kind::Ambiguous) {
+						block(AutomationExport::AmbiguousDocument);
+					} else if (kind == VideoRich::Kind::Video) {
+						unavailable();
+					}
+				});
+			}
+		}, [&](const MTPDmessageMediaPaidMedia &data) {
+			scan(data.vextended_media(), restricted);
+		}, [&](const MTPDmessageMediaWebPage &data) {
+			scan(data.vwebpage(), restricted);
+		}, [&](const MTPDmessageMediaGame &data) {
+			scan(data.vgame().data().vdocument(), restricted);
+		}, [&](const MTPDmessageMediaStory &data) {
+			story(data.vstory(), restricted);
+		}, [&](const MTPDmessageMediaUnsupported &) {
+			unavailable();
+		}, [](const auto &) {
+		});
+	}
+	void scan(const MTPMessageExtendedMedia &value, bool restricted) {
+		ScanExtendedMedia(value, [&](const MTPMessageMedia &media) {
+			scan(media, restricted);
+		}, unavailable);
+	}
+	void scan(const MTPPollAnswer &value, bool restricted) {
+		value.match([&](const MTPDpollAnswer &data) {
+			scan(data.vmedia(), restricted);
+		}, [](const auto &) {
+			// Input-only answer constructors have no downloadable document.
+		});
+	}
+	void scan(const MTPMessageReplyHeader &value, bool restricted) {
+		value.match([&](const MTPDmessageReplyHeader &data) {
+			scan(data.vreply_media(), restricted);
+		}, [](const MTPDmessageReplyStoryHeader &) {
+		});
+	}
+	void story(const tl::conditional<MTPStoryItem> &value, bool restricted) {
+		if (storyAttached()) {
+			return;
+		} else if (!value || value->type() != mtpc_storyItem) {
+			unavailable();
+		} else {
+			const auto &data = value->c_storyItem();
+			const auto protectedMedia = restricted || data.is_noforwards();
+			scan(data.vmedia(), protectedMedia);
+			scan(data.vmusic(), protectedMedia);
+		}
+	}
+	void scan(const MTPWebPage &value, bool restricted) {
+		value.match([&](const MTPDwebPage &data) {
+			scan(data.vdocument(), restricted);
+			scan(data.vattributes(), restricted);
+			if (const auto page = data.vcached_page()) {
+				const auto &content = page->data();
+				if (content.is_part() && partialWebPage()) {
+					return;
+				}
+				const auto &documents = content.vdocuments().v;
+				const auto selection = SelectPageVideos(documents, content.vblocks().v, automation);
+				if (selection.ambiguousDocument) {
+					block(AutomationExport::AmbiguousDocument);
+					return;
+				}
+				for (auto i = 0; i != selection.unavailable; ++i) {
+					unavailable();
+				}
+				for (const auto index : selection.videos) {
+					scan(documents[index], restricted);
+				}
+			}
+		}, [&](const MTPDwebPagePending &) {
+			unavailable();
+		}, [&](const MTPDwebPageNotModified &) {
+			unavailable();
+		}, [](const MTPDwebPageEmpty &) {
+		});
+	}
+	void scan(const MTPWebPageAttribute &value, bool restricted) {
+		value.match([&](const MTPDwebPageAttributeStory &data) {
+			story(data.vstory(), restricted);
+		}, [&](const auto &data) {
+			if constexpr (requires { data.vdocuments(); }) {
+				scan(data.vdocuments(), restricted);
+				scan(data.vsettings(), restricted);
+			} else if constexpr (requires { data.vgift(); }) {
+				scan(data.vgift(), restricted);
+			} else if constexpr (requires { data.vstickers(); }) {
+				scan(data.vstickers(), restricted);
+			} else if constexpr (requires { data.vicons(); }) {
+				scan(data.vicons(), restricted);
+			}
+		});
+	}
+	void scan(const MTPThemeSettings &value, bool restricted) {
+		scan(value.data().vwallpaper(), restricted);
+	}
+	void scan(const MTPWallPaper &value, bool restricted) {
+		if (value.type() == mtpc_wallPaper) {
+			scan(value.c_wallPaper().vdocument(), restricted);
+		}
+	}
+	void scan(const MTPStarGift &value, bool restricted) {
+		value.match([&](const MTPDstarGift &data) {
+			scan(data.vsticker(), restricted);
+		}, [&](const MTPDstarGiftUnique &data) {
+			for (const auto &attribute : data.vattributes().v) {
+				attribute.match([&](const auto &data) {
+					if constexpr (requires { data.vdocument(); }) {
+						scan(data.vdocument(), restricted);
+					}
+				});
+			}
+		});
+	}
+	void scan(const MTPMessageAction &value, bool restricted) {
+		value.match([&](const MTPDmessageActionBotAllowed &data) {
+			if (const auto app = data.vapp(); app && app->type() == mtpc_botApp) {
+				scan(app->c_botApp().vdocument(), restricted);
+				scan(app->c_botApp().vphoto(), restricted);
+			}
+		}, [&](const MTPDmessageActionRequestedPeerSentMe &data) {
+			scan(data.vpeers(), restricted);
+		}, [&](const MTPDmessageActionSetChatTheme &data) {
+			if (data.vtheme().type() == mtpc_chatThemeUniqueGift) {
+				const auto &theme = data.vtheme().c_chatThemeUniqueGift();
+				scan(theme.vgift(), restricted);
+				scan(theme.vtheme_settings(), restricted);
+			}
+		}, [&](const auto &data) {
+			if constexpr (requires { data.vphoto(); }) {
+				scan(data.vphoto(), restricted);
+			} else if constexpr (requires { data.vwallpaper(); }) {
+				scan(data.vwallpaper(), restricted);
+			} else if constexpr (requires { data.vgift(); }) {
+				scan(data.vgift(), restricted);
+			} else if constexpr (requires { data.vanswer(); }) {
+				scan(data.vanswer(), restricted);
+			}
+		});
+	}
+};
 
 QString Bytes(qint64 value) {
 	return QString::number(value / (1024. * 1024.), 'f', 1) + u" MB"_q;
@@ -81,6 +419,31 @@ QString StateKey(State state) {
 	Unexpected("Video export state");
 }
 
+QString ValidateExisting(
+		const QString &folder,
+		VideoFiles::Manifest &manifest,
+		const std::atomic<bool> &cancelled) {
+	for (auto &entry : manifest.entries) {
+		const auto path = QDir(folder).filePath(entry.name);
+		if (VideoFiles::Complete(folder, entry, &cancelled)) {
+			if (manifest.privateFiles && !QFile::setPermissions(
+					path, QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+				return u"Could not restrict access to the export file."_q;
+			}
+		} else {
+			if (entry.status == u"complete"_q && QFileInfo::exists(path) && !cancelled.load()) {
+				const auto quarantine = path + '.'
+					+ QUuid::createUuid().toString(QUuid::WithoutBraces) + u".corrupt"_q;
+				if (!QFile::rename(path, quarantine)) {
+					return u"Could not preserve an incomplete export file."_q;
+				}
+			}
+			entry.status = u"pending"_q;
+		}
+	}
+	return cancelled.load() ? u"Cancelled"_q : QString();
+}
+
 } // namespace
 
 class VideoManager::Impl final : public base::has_weak_ptr {
@@ -89,18 +452,48 @@ public:
 	~Impl();
 	void chooseFolder(not_null<PeerData*> peer);
 	void show();
+	[[nodiscard]] AutomationStart startAutomation(
+		not_null<PeerData*> peer,
+		const QString &folder,
+		bool rescan,
+		bool partialHistory);
+	[[nodiscard]] bool automationFoundStoryAttachment(const QString &folder) const;
+	[[nodiscard]] bool manualExportOwns(const QString &folder) const;
+	void stopAutomation(const QString &folder);
+	void setAutomationAttention(
+		not_null<PeerData*> peer, const QString &folder, const QString &detail);
+	[[nodiscard]] AutomationExport automationResult(
+		const QString &folder,
+		int &maxId,
+		AutomationData::ChannelScanVersion &channelVersion,
+		QString *waitFailure) const;
 	[[nodiscard]] State state(not_null<PeerData*> peer) const;
 
 private:
 	struct Video {
 		VideoFiles::Entry entry;
 		not_null<DocumentData*> document;
-		FullMsgId origin;
+		Data::FileOrigin origin;
 		int attempts = 0;
+		bool requiresBypass = false;
+	};
+	struct RichPreview {
+		MsgId id;
+		bool requiresBypass = false;
+	};
+	struct QuizSolution {
+		MsgId id;
+		quint64 pollId = 0;
 		bool requiresBypass = false;
 	};
 	struct Job {
 		explicit Job(not_null<PeerData*> value) : peer(value) {
+		}
+		void blockMediaScan(AutomationExport reason) {
+			if (!mediaBlocker) {
+				mediaBlocker = reason;
+			}
+			state = State::Failed;
 		}
 
 		not_null<PeerData*> peer;
@@ -108,22 +501,43 @@ private:
 		QString folder;
 		VideoFiles::Manifest manifest;
 		std::vector<Video> videos;
-		QSet<QString> discovered;
+		QHash<QString, qint64> discovered;
 		std::vector<not_null<PeerData*>> sources;
+		QQueue<RichPreview> richPreviews;
+		QQueue<QuizSolution> quizSolutions;
 		int source = 0;
 		int offset = 0;
 		int snapshot = 0;
+		int maxId = 0;
+		AutomationData::ChannelScanVersion channelVersion;
 		int scanned = 0;
-		int scanAttempts = 0;
+		AutomationData::ScanRequestRetry scanRetry;
+		AutomationData::DownloadProgress downloadProgress;
+		AutomationData::JobWaits waits;
+		QString waitFailure;
+		AutomationData::WaitReason downloadBlocker = AutomationData::WaitReason::DownloadSlot;
 		mtpRequestId request = 0;
 		qint64 waitUntil = 0;
 		State state = State::Preparing;
 		QString error;
+		std::optional<QString> attention;
+		std::optional<AutomationExport> mediaBlocker;
 		std::unique_ptr<QLockFile> lock;
 		std::unique_ptr<mtpFileLoader> loader;
 		std::shared_ptr<std::atomic<bool>> cancelled;
 		int current = -1;
 		int generation = 0;
+		bool automation = false;
+		bool hasStoryAttachment = false;
+		bool rescan = false;
+		bool partialHistory = false;
+		bool changed = false;
+		bool unstableSnapshot = false;
+		bool accessLost = false;
+		bool quizIncomplete = false;
+		bool partialWebPage = false;
+		bool scanRequestFailed = false;
+		bool sourcesReady = false;
 		bool ioPending = false;
 		bool needsSave = false;
 		qint64 speedBytes = 0;
@@ -133,15 +547,48 @@ private:
 	};
 
 	void add(not_null<PeerData*> peer, const QString &parent);
+	Job &create(not_null<PeerData*> peer, const QString &parent, const QString &folder);
 	void prepare(Job &job);
 	void scan(Job &job);
+	void loadRichPreview(Job &job);
+	void loadQuizSolution(Job &job);
+	void quizSolutionUnavailable(Job &job);
+	template <typename Request, typename Done>
+	void sendScanRequest(Job &job, Request request, Done done,
+		Fn<void(const MTP::Error &)> manualFailure = {});
+	[[nodiscard]] bool finishScanRequest(Job &job, const MTP::Error *error = nullptr);
+	[[nodiscard]] bool retryScan(Job &job, qint64 floodDelay = 0);
+	void scanFailed(Job &job, const MTP::Error *error);
+	void scanProgressed(Job &job);
+	void validateDiscovered(Job &job);
 	void receive(Job &job, const MTPmessages_Messages &result);
-	void media(
+	void richMedia(
 		Job &job,
 		FullMsgId origin,
-		const MTPMessageMedia &media,
+		const MTPRichMessage &message,
 		bool requiresBypass);
+	MessageVideoMedia mediaVisitor(Job &job, FullMsgId origin);
+	void scanMessageMedia(
+		Job &job,
+		FullMsgId origin,
+		const MTPMessage &message,
+		bool requiresBypass);
+	void scanDocument(
+		Job &job,
+		FullMsgId origin,
+		const MTPDocument &document,
+		bool requiresBypass,
+		bool expectedVideo,
+		bool rich);
+	void addVideo(
+		Job &job,
+		FullMsgId origin,
+		not_null<DocumentData*> document,
+		bool requiresBypass,
+		bool rich);
 	void pump();
+	void beginIO(Job &job);
+	void endIO(Job &job);
 	void download(Job &job, int index);
 	void finish(Job &job, int generation, QString error, bool publish);
 	void save(Job &job);
@@ -166,7 +613,7 @@ private:
 	QPushButton *_retry = nullptr;
 	std::vector<std::unique_ptr<Job>> _jobs;
 	QMap<DocumentId, QString> _completed;
-	QSet<DocumentId> _activeDocuments;
+	QHash<DocumentId, Job*> _activeDocuments;
 	VideoExportStates _states;
 	std::shared_ptr<std::atomic<bool>> _restoreCancelled = std::make_shared<std::atomic<bool>>(false);
 	bool _restoreAnnounced = false;
@@ -331,35 +778,175 @@ void VideoManager::Impl::show() {
 
 void VideoManager::Impl::add(not_null<PeerData*> peer, const QString &parent) {
 	const auto normalizedParent = QDir::cleanPath(QDir(parent).absolutePath());
-	const auto folder = QDir(normalizedParent).filePath(
-		u"account_"_q + QString::number(_session->uniqueId()) + '/'
-		+ VideoFiles::SafeName(peer->name()) + '_' + QString::number(peer->id.value));
 	for (const auto &job : _jobs) {
 		if (job->peer == peer && job->parent == normalizedParent) {
 			_table->selectRow(int(&job - _jobs.data()));
-			if (!job->ioPending
+			if (!job->automation && !job->ioPending
 				&& (job->state == State::Complete || job->state == State::Failed || job->state == State::Cancelled)) {
 				prepare(*job);
 			}
 			return;
 		}
 	}
+	const auto folder = QDir(normalizedParent).filePath(
+		u"account_"_q + QString::number(_session->uniqueId()) + '/'
+		+ VideoFiles::SafeName(peer->name()) + '_' + QString::number(peer->id.value));
+	prepare(create(peer, normalizedParent, folder));
+	refresh();
+	_table->selectRow(int(_jobs.size()) - 1);
+}
+
+VideoManager::Impl::Job &VideoManager::Impl::create(
+		not_null<PeerData*> peer,
+		const QString &parent,
+		const QString &folder) {
 	auto owned = std::make_unique<Job>(peer);
 	const auto job = owned.get();
-	job->parent = normalizedParent;
+	job->parent = parent;
 	job->folder = folder;
 	job->cancelled = std::make_shared<std::atomic<bool>>(false);
-	job->manifest.account = QString::number(_session->uniqueId());
-	job->manifest.peer = QString::number(peer->id.value);
-	job->manifest.title = peer->name();
 	job->sources.push_back(peer);
 	if (const auto migrated = peer->migrateFrom()) {
 		job->sources.push_back(migrated);
 	}
 	_jobs.push_back(std::move(owned));
-	prepare(*job);
+	return *job;
+}
+
+AutomationStart VideoManager::Impl::startAutomation(
+		not_null<PeerData*> peer,
+		const QString &folder,
+		bool rescan,
+		bool partialHistory) {
+	if (manualExportOwns(folder)) {
+		return AutomationStart::ManualConflict;
+	}
+	const auto parent = QFileInfo(QFileInfo(folder).path()).path();
+	auto selected = static_cast<Job*>(nullptr);
+	auto busy = false;
+	for (const auto &job : _jobs) {
+		if (job->folder != folder) {
+			continue;
+		}
+		if (job->peer != peer || job->ioPending || job->loader || job->request
+			|| job->needsSave) {
+			busy = true;
+			continue;
+		}
+		if (job->automation) {
+			selected = job.get();
+		}
+	}
+	if (busy) {
+		return AutomationStart::Busy;
+	}
+	auto &job = selected ? *selected : create(peer, parent, folder);
+	job.automation = true;
+	job.folder = folder;
+	job.rescan = rescan;
+	job.accessLost = false;
+	job.partialHistory = partialHistory;
+	job.attention.reset();
+	job.changed = job.unstableSnapshot = false;
+	prepare(job);
 	refresh();
-	_table->selectRow(int(_jobs.size()) - 1);
+	return AutomationStart::Started;
+}
+
+bool VideoManager::Impl::automationFoundStoryAttachment(const QString &folder) const {
+	return ranges::any_of(_jobs, [&](const auto &job) {
+		return job->automation && job->folder == folder && job->hasStoryAttachment;
+	});
+}
+
+bool VideoManager::Impl::manualExportOwns(const QString &folder) const {
+	return ranges::any_of(_jobs, [&](const auto &job) {
+		return !job->automation && job->folder == folder
+			&& (job->state == State::Preparing || job->state == State::Scanning
+				|| job->state == State::Downloading || job->state == State::Paused
+				|| job->ioPending || job->needsSave
+				|| (job->lock && job->lock->isLocked()));
+	});
+}
+
+void VideoManager::Impl::stopAutomation(const QString &folder) {
+	for (const auto &job : _jobs) {
+		if (job->automation && job->folder == folder) {
+			if (job->state == State::Preparing || job->state == State::Scanning
+				|| job->state == State::Downloading || job->state == State::Paused) {
+				stop(*job, State::Cancelled);
+				_timer.start(250);
+			}
+			return;
+		}
+	}
+}
+
+void VideoManager::Impl::setAutomationAttention(
+		not_null<PeerData*> peer,
+		const QString &folder,
+		const QString &detail) {
+	for (const auto &job : _jobs) {
+		if (job->automation && job->folder == folder) {
+			if (job->attention != detail) {
+				job->attention = detail;
+				refresh();
+			}
+			return;
+		}
+	}
+	auto &job = create(peer, QFileInfo(QFileInfo(folder).path()).path(), folder);
+	job.automation = true;
+	job.state = State::Complete;
+	job.attention = detail;
+	job.manifest.title = peer->name();
+	refresh();
+}
+
+AutomationExport VideoManager::Impl::automationResult(
+		const QString &folder,
+		int &maxId,
+		AutomationData::ChannelScanVersion &channelVersion,
+		QString *waitFailure) const {
+	for (const auto &job : _jobs) {
+		if (!job->automation || job->folder != folder) {
+			continue;
+		}
+		if (!job->waitFailure.isEmpty()) {
+			if (waitFailure) {
+				*waitFailure = job->waitFailure;
+			}
+			return AutomationExport::WaitExpired;
+		} else if (job->accessLost) {
+			return AutomationExport::AccessLost;
+		} else if (job->ioPending || job->needsSave) {
+			return AutomationExport::Running;
+		} else if (job->mediaBlocker) {
+			return *job->mediaBlocker;
+		} else if (job->unstableSnapshot) {
+			channelVersion = job->channelVersion;
+			return AutomationExport::UnstableSnapshot;
+		} else if (job->state == State::Complete) {
+			if (!job->rescan && !AutomationData::Exported(job->manifest)) {
+				return AutomationExport::Failed;
+			}
+			maxId = job->maxId;
+			channelVersion = job->channelVersion;
+			return job->changed ? AutomationExport::Changed : AutomationExport::Complete;
+		} else if (job->state == State::Failed || job->state == State::Cancelled) {
+			if (job->partialWebPage) {
+				return AutomationExport::PartialWebPage;
+			} else if (job->scanRequestFailed) {
+				return AutomationExport::ScanFailed;
+			} else if (job->quizIncomplete) {
+				return AutomationExport::QuizIncomplete;
+			}
+			return job->error == VideoFiles::ManifestTooLargeError()
+				? AutomationExport::ManifestTooLarge
+				: AutomationExport::Failed;
+		}
+	}
+	return AutomationExport::Running;
 }
 
 void VideoManager::Impl::prepare(Job &value) {
@@ -369,10 +956,25 @@ void VideoManager::Impl::prepare(Job &value) {
 		return;
 	}
 	job->lock = nullptr;
+	job->sources.resize(1, job->peer);
+	if (!job->automation) {
+		if (const auto migrated = job->peer->migrateFrom()) {
+			job->sources.push_back(migrated);
+		}
+	}
 	job->videos.clear();
 	job->discovered.clear();
-	job->source = job->offset = job->snapshot = job->scanned = 0;
-	job->scanAttempts = 0;
+	job->richPreviews.clear();
+	job->quizSolutions.clear();
+	job->quizIncomplete = false;
+	job->mediaBlocker.reset();
+	job->source = job->offset = job->snapshot = job->maxId = job->scanned = 0;
+	job->partialWebPage = job->scanRequestFailed = false;
+	job->scanRetry = {};
+	job->waits = {};
+	job->waitFailure.clear();
+	job->channelVersion = {};
+	job->sourcesReady = !job->automation;
 	job->current = -1;
 	job->waitUntil = 0;
 	job->needsSave = false;
@@ -384,13 +986,19 @@ void VideoManager::Impl::prepare(Job &value) {
 		QString::number(job->peer->id.value),
 		job->peer->name(),
 	};
-	job->ioPending = true;
+	job->manifest.privateFiles = job->automation;
+	job->hasStoryAttachment = false;
+	beginIO(*job);
 	const auto parent = job->parent;
 	const auto initial = job->manifest;
 	const auto cancelled = job->cancelled;
+	const auto fixedFolder = job->automation ? job->folder : QString();
+	const auto rescan = job->rescan;
 	_workers.start([=, weak = base::make_weak(this)] {
-		const auto folder = VideoFiles::ChatFolder(
-			parent, initial.account, initial.peer, initial.title);
+		const auto config = initial.privateFiles ? std::nullopt : AutomationDisk::ReadConfig();
+		const auto reservedParent = config && AutomationDisk::InAutomationRoot(config->root, parent);
+		const auto folder = !fixedFolder.isEmpty() ? fixedFolder : reservedParent ? parent
+			: VideoFiles::ChatFolder(parent, initial.account, initial.peer, initial.title);
 		crl::on_main(weak, [=] {
 			job->folder = folder;
 			refresh();
@@ -398,41 +1006,38 @@ void VideoManager::Impl::prepare(Job &value) {
 		auto manifest = initial;
 		auto error = QString();
 		auto lock = std::make_shared<std::unique_ptr<QLockFile>>();
-		if (!QDir().mkpath(folder)) {
+		if (reservedParent || (config && AutomationDisk::InAutomationRoot(config->root, folder))) {
+			error = u"Choose a folder outside the automation directory."_q;
+		} else if (!fixedFolder.isEmpty() && QFileInfo(folder).isSymLink()) {
+			error = u"Invalid export directory."_q;
+		} else if (rescan && !QFileInfo::exists(QDir(folder).filePath(u"video-export.json"_q))) {
+			error = u"Missing export manifest."_q;
+		} else if (!QDir().mkpath(folder)) {
 			error = u"Could not create the destination folder."_q;
 		} else {
 			*lock = std::make_unique<QLockFile>(QDir(folder).filePath(u".video-export.lock"_q));
 			if (!(*lock)->tryLock()) {
 				error = u"Another export is using this folder."_q;
+			} else if (initial.privateFiles && !QFile::setPermissions(folder,
+					QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner)) {
+				error = u"Could not restrict the destination folder permissions."_q;
 			} else {
 				error = VideoFiles::Read(folder, manifest);
-				if (error.isEmpty()) {
-					for (auto &entry : manifest.entries) {
-						if (!VideoFiles::Complete(folder, entry, cancelled.get())) {
-							const auto path = QDir(folder).filePath(entry.name);
-							if (entry.status == u"complete"_q
-								&& QFileInfo::exists(path)
-								&& !cancelled->load()) {
-								const auto quarantine = path + '.'
-									+ QUuid::createUuid().toString(QUuid::WithoutBraces) + u".corrupt"_q;
-								if (!QFile::rename(path, quarantine)) {
-									error = u"Could not preserve an incomplete export file."_q;
-									break;
-								}
-							}
-							entry.status = u"pending"_q;
-						}
-					}
+				manifest.scanComplete = false;
+				manifest.unavailable = 0;
+				manifest.telegramDownloadsOnly = initial.privateFiles;
+				if (error.isEmpty() && !initial.privateFiles) {
+					error = ValidateExisting(folder, manifest, *cancelled);
 				}
 				if (cancelled->load()) {
 					error = u"Cancelled"_q;
-				} else if (error.isEmpty()) {
+				} else if (error.isEmpty() && !initial.privateFiles) {
 					error = VideoFiles::Write(folder, manifest);
 				}
 			}
 		}
 		crl::on_main(weak, [=, manifest = std::move(manifest)]() mutable {
-			job->ioPending = false;
+			endIO(*job);
 			job->folder = folder;
 			job->manifest = std::move(manifest);
 			job->lock = std::move(*lock);
@@ -440,7 +1045,7 @@ void VideoManager::Impl::prepare(Job &value) {
 			if (job->state == State::Preparing) {
 				job->state = error.isEmpty() ? State::Scanning : State::Failed;
 			}
-			if (!error.isEmpty() && error != u"Cancelled"_q) {
+			if (!job->waitFailure.isEmpty() || (!error.isEmpty() && error != u"Cancelled"_q)) {
 				job->lock = nullptr;
 			}
 			pump();
@@ -449,10 +1054,78 @@ void VideoManager::Impl::prepare(Job &value) {
 	});
 }
 
+template <typename Request, typename Done>
+void VideoManager::Impl::sendScanRequest(
+		Job &job,
+		Request request,
+		Done done,
+		Fn<void(const MTP::Error &)> manualFailure) {
+	auto sender = _api.request(std::move(request));
+	(void)sender.done([=, &job](const typename Request::ResponseType &result) {
+		if (finishScanRequest(job)) {
+			done(result);
+		}
+	}).fail([=, &job](const MTP::Error &error) {
+		if (!finishScanRequest(job, &error)) {
+			return;
+		}
+		if (!job.automation && manualFailure) {
+			manualFailure(error);
+		} else {
+			scanFailed(job, &error);
+		}
+	});
+	if (job.automation) {
+		job.scanRetry.sent(_clock.elapsed());
+		job.request = sender.handleAllErrors().send();
+	} else {
+		job.request = sender.handleFloodErrors().send();
+	}
+}
+
+bool VideoManager::Impl::finishScanRequest(Job &job, const MTP::Error *error) {
+	job.request = 0;
+	const auto expired = job.scanRetry.expired(_clock.elapsed());
+	job.scanRetry.received();
+	if (expired) {
+		scanFailed(job, error);
+	}
+	return !expired;
+}
+
 void VideoManager::Impl::scan(Job &job) {
+	if (!job.richPreviews.empty()) {
+		loadRichPreview(job);
+		return;
+	}
+	if (!job.quizSolutions.empty()) {
+		loadQuizSolution(job);
+		return;
+	}
+	if (!job.sourcesReady) {
+		const auto channel = job.peer->asChannel();
+		if (channel && !channel->getMigrateFromChat() && !channel->wasFullUpdated()) {
+			sendScanRequest(job, MTPchannels_GetFullChannel(
+				channel->inputChannel()
+			), [=, &job](const MTPmessages_ChatFull &result) {
+				_session->api().processFullPeer(channel, result);
+				if (!channel->wasFullUpdated()) {
+					job.state = State::Failed;
+					job.error = u"Could not confirm the channel's history sources."_q;
+				}
+			});
+			return;
+		}
+		if (const auto migrated = channel ? channel->getMigrateFromChat() : nullptr) {
+			job.sources.push_back(migrated);
+		}
+		job.sourcesReady = true;
+		scanProgressed(job);
+	}
 	const auto source = job.sources[job.source];
-	job.request = _api.request(MTPmessages_GetHistory(
-		source->input(),
+	const auto chat = source->asChat();
+	sendScanRequest(job, MTPmessages_GetHistory(
+		chat ? MTP_inputPeerChat(chat->inputChat()) : source->input(),
 		MTP_int(job.offset),
 		MTP_int(0), // offset_date
 		MTP_int(0), // add_offset
@@ -460,27 +1133,170 @@ void VideoManager::Impl::scan(Job &job) {
 		MTP_int(job.snapshot), // max_id, exclusive
 		MTP_int(0), // min_id
 		MTP_long(0)
-	)).done([=, &job](const MTPmessages_Messages &result) {
-		job.request = 0;
-		job.scanAttempts = 0;
+	), [=, &job](const MTPmessages_Messages &result) {
+		scanProgressed(job);
 		receive(job, result);
-	}).fail([=, &job](const MTP::Error &error) {
-		job.request = 0;
-		const auto type = error.type();
-		if (type.startsWith(u"FLOOD_WAIT_"_q)
-			|| type.startsWith(u"FLOOD_PREMIUM_WAIT_"_q)) {
-			job.waitUntil = _clock.elapsed() + std::max(qint64(1), type.section('_', -1).toLongLong()) * 1000;
-		} else if (++job.scanAttempts < kMaxAttempts) {
-			job.waitUntil = _clock.elapsed() + 2000 * job.scanAttempts;
-		} else {
-			job.state = State::Failed;
-			job.error = MTP::IgnoreError(error) ? u"History request interrupted."_q : type;
-			job.needsSave = true;
+	});
+}
+
+void VideoManager::Impl::loadRichPreview(Job &job) {
+	const auto preview = job.richPreviews.head();
+	const auto source = job.sources[job.source];
+	const auto chat = source->asChat();
+	sendScanRequest(job, MTPmessages_GetRichMessage(
+		chat ? MTP_inputPeerChat(chat->inputChat()) : source->input(),
+		MTP_int(preview.id.bare)
+	), [=, &job](const MTPmessages_Messages &result) {
+		scanProgressed(job);
+		job.richPreviews.dequeue();
+		auto full = static_cast<const MTPDmessage*>(nullptr);
+		auto matches = 0;
+		result.match([](const MTPDmessages_messagesNotModified &) {
+		}, [&](const auto &data) {
+			for (const auto &entry : data.vmessages().v) {
+				entry.match([&](const auto &message) {
+					if (message.vid().v != preview.id.bare) {
+						return;
+					}
+					++matches;
+					if constexpr (MTPDmessage::Is<decltype(message)>()) {
+						if (peerFromMTP(message.vpeer_id()) == source->id) {
+							full = &message;
+						}
+					}
+				});
+			}
+		});
+		const auto rich = (matches == 1 && full)
+			? static_cast<const MTPRichMessage*>(full->vrich_message())
+			: nullptr;
+		if (!rich || rich->data().is_part()) {
+			++job.manifest.unavailable;
+			return;
 		}
-	}).handleFloodErrors().send();
+		richMedia(
+			job,
+			FullMsgId(source->id, preview.id),
+			*rich,
+			preview.requiresBypass || full->is_noforwards() || !source->allowsForwarding());
+	}, [=, &job](const MTP::Error &error) {
+		if (Api::IsHistoryAccessError(error)) {
+			scanFailed(job, &error);
+		} else if (!retryScan(job, ScanFloodDelay(error))) {
+			scanProgressed(job);
+			job.richPreviews.dequeue();
+			++job.manifest.unavailable;
+		}
+	});
+}
+
+void VideoManager::Impl::loadQuizSolution(Job &job) {
+	const auto quiz = job.quizSolutions.head();
+	const auto source = job.sources[job.source];
+	sendScanRequest(job, MTPmessages_GetPollResults(
+		source->input(),
+		MTP_int(quiz.id.bare),
+		MTP_long(0) // Request the full result, not a delta from our poll hash.
+	), [=, &job](const MTPUpdates &result) {
+		auto candidate = static_cast<const MTPDupdateMessagePoll*>(nullptr);
+		auto matches = 0;
+		const auto find = [&](const MTPUpdate &update) {
+			if (update.type() != mtpc_updateMessagePoll) {
+				return;
+			}
+			const auto &data = update.c_updateMessagePoll();
+			const auto peer = data.vpeer();
+			const auto msg = data.vmsg_id();
+			if (data.vpoll_id().v == quiz.pollId
+				&& (!peer || peerFromMTP(*peer) == source->id)
+				&& (!msg || msg->v == quiz.id.bare)) {
+				candidate = &data;
+				++matches;
+			}
+		};
+		result.match([&](const auto &data) {
+			if constexpr (requires { data.vupdates(); }) {
+				for (const auto &update : data.vupdates().v) {
+					find(update);
+				}
+			} else if constexpr (MTPDupdateShort::Is<decltype(data)>()) {
+				find(data.vupdate());
+			}
+		});
+		if (matches != 1 || !CompleteQuizSolution(candidate->vresults().data())) {
+			if (!retryScan(job)) {
+				quizSolutionUnavailable(job);
+			}
+			return;
+		}
+		scanProgressed(job);
+		job.quizSolutions.dequeue();
+		auto visitor = mediaVisitor(job, FullMsgId(source->id, quiz.id));
+		if (const auto poll = candidate->vpoll()) {
+			if (visitor.blockMutablePoll(poll->data())) {
+				return;
+			}
+			visitor.scan(poll->data().vanswers(), quiz.requiresBypass);
+		}
+		visitor.scan(candidate->vresults().data().vsolution_media(), quiz.requiresBypass);
+	}, [=, &job](const MTP::Error &error) {
+		if (Api::IsHistoryAccessError(error)) {
+			scanFailed(job, &error);
+		} else if (!retryScan(job, ScanFloodDelay(error))) {
+			quizSolutionUnavailable(job);
+		}
+	});
+}
+
+void VideoManager::Impl::quizSolutionUnavailable(Job &job) {
+	scanProgressed(job);
+	job.quizSolutions.dequeue();
+	job.quizIncomplete = true;
+	++job.manifest.unavailable;
+}
+
+bool VideoManager::Impl::retryScan(Job &job, qint64 floodDelay) {
+	const auto now = _clock.elapsed();
+	if (job.automation) {
+		job.waits.observe(AutomationData::WaitReason::ScanRequest, true, now);
+	}
+	if (floodDelay && !job.automation) {
+		job.waitUntil = now + floodDelay;
+		return true;
+	}
+	if (const auto next = job.scanRetry.retryAt(now, floodDelay)) {
+		job.waitUntil = *next;
+		return true;
+	}
+	return false;
+}
+
+void VideoManager::Impl::scanProgressed(Job &job) {
+	job.scanRetry.progressed();
+	job.waits.clear(AutomationData::WaitReason::ScanRequest);
+}
+
+void VideoManager::Impl::scanFailed(Job &job, const MTP::Error *error) {
+	job.accessLost = job.automation && error && Api::IsHistoryAccessError(*error);
+	if (job.accessLost || !retryScan(job, error ? ScanFloodDelay(*error) : 0)) {
+		job.state = State::Failed;
+		job.scanRequestFailed = true;
+		job.waits.clear(AutomationData::WaitReason::ScanRequest);
+		job.error = !error ? u"History request timed out."_q
+			: MTP::IgnoreError(*error) ? u"History request interrupted."_q : error->type();
+		job.needsSave = true;
+	}
 }
 
 void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
+	if (job.rescan && job.sources[job.source]->isChannel()
+		&& !job.channelVersion.observe(result.type() == mtpc_messages_channelMessages
+			? std::optional(result.c_messages_channelMessages().vpts().v)
+			: std::nullopt)) {
+		job.unstableSnapshot = true;
+		job.state = State::Failed;
+		return;
+	}
 	auto messages = QVector<MTPMessage>();
 	result.match([&](const MTPDmessages_messages &data) {
 		messages = data.vmessages().v;
@@ -499,10 +1315,23 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 	if (messages.isEmpty()) {
 		if (++job.source < int(job.sources.size())) {
 			job.offset = job.snapshot = 0;
+		} else if (job.quizIncomplete && job.automation) {
+			job.state = State::Failed;
+			job.error = u"Telegram did not reveal the full quiz solution."_q;
+		} else if (job.rescan) {
+			if (!job.partialHistory) {
+				const auto keys = QSet<QString>(job.discovered.keyBegin(), job.discovered.keyEnd());
+				job.changed |= !AutomationData::SameOccurrences(job.manifest, keys);
+			}
+			job.state = job.manifest.unavailable ? State::Failed : State::Complete;
 		} else {
-			job.manifest.scanComplete = true;
 			job.state = State::Downloading;
-			job.needsSave = true;
+			if (job.automation) {
+				validateDiscovered(job);
+			} else {
+				job.manifest.scanComplete = true;
+				job.needsSave = true;
+			}
 		}
 		return;
 	}
@@ -510,16 +1339,24 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 	auto maximum = 0;
 	const auto source = job.sources[job.source];
 	for (const auto &message : messages) {
+		const auto origin = FullMsgId(source->id, IdFromMessage(message));
+		const auto requiresBypass = !source->allowsForwarding();
+		scanMessageMedia(job, origin, message, requiresBypass);
+		if (job.hasStoryAttachment || job.state != State::Scanning) {
+			job.state = State::Failed;
+			return;
+		}
 		message.match([&](const MTPDmessage &data) {
 			const auto id = data.vid().v;
 			minimum = std::min(minimum, id);
 			maximum = std::max(maximum, id);
-			if (const auto value = data.vmedia()) {
-				media(
-					job,
-					FullMsgId(source->id, MsgId(id)),
-					*value,
-					data.is_noforwards() || !source->allowsForwarding());
+			const auto restricted = requiresBypass || data.is_noforwards();
+			if (const auto rich = data.vrich_message()) {
+				if (rich->data().is_part()) {
+					job.richPreviews.enqueue({ origin.msg, restricted });
+				} else {
+					richMedia(job, origin, *rich, restricted);
+				}
 			}
 		}, [&](const MTPDmessageService &data) {
 			minimum = std::min(minimum, data.vid().v);
@@ -528,52 +1365,172 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 			minimum = std::min(minimum, data.vid().v);
 			maximum = std::max(maximum, data.vid().v);
 		});
+		if (job.mediaBlocker) {
+			return;
+		}
 	}
 	job.scanned += messages.size();
+	if (job.source == 0) {
+		job.maxId = std::max(job.maxId, maximum);
+	}
 	if (minimum <= 0 || (job.offset && minimum >= job.offset)) {
 		job.error = u"History pagination stopped advancing; completeness cannot be confirmed."_q;
 		job.state = State::Failed;
 	} else {
 		job.offset = minimum;
-		if (!job.snapshot) {
+		if (!job.snapshot && maximum < std::numeric_limits<int>::max()) {
 			job.snapshot = maximum + 1;
 		}
 	}
-	job.needsSave = true;
+	job.needsSave = !job.automation;
 }
 
-void VideoManager::Impl::media(
+void VideoManager::Impl::validateDiscovered(Job &job) {
+	const auto keys = QSet<QString>(job.discovered.keyBegin(), job.discovered.keyEnd());
+	AutomationData::PruneUnseen(job.manifest, keys);
+	for (const auto &video : job.videos) {
+		const auto key = VideoFiles::Key(video.entry);
+		const auto prior = job.manifest.entries.constFind(key);
+		if (prior != job.manifest.entries.cend() && prior->size != video.entry.size) {
+			job.manifest.entries.remove(key);
+		}
+	}
+	const auto folder = job.folder;
+	const auto cancelled = job.cancelled;
+	auto manifest = job.manifest;
+	beginIO(job);
+	_workers.start([=, &job, weak = base::make_weak(this)]() mutable {
+		const auto error = ValidateExisting(folder, manifest, *cancelled);
+		crl::on_main(weak, [=, &job, manifest = std::move(manifest)]() mutable {
+			endIO(job);
+			if (job.state != State::Downloading) {
+				return;
+			} else if (!error.isEmpty()) {
+				job.state = State::Failed;
+				job.error = error;
+				return;
+			}
+			job.manifest = std::move(manifest);
+			job.manifest.scanComplete = true;
+			for (auto &video : job.videos) {
+				const auto old = job.manifest.entries.constFind(VideoFiles::Key(video.entry));
+				if (old != job.manifest.entries.cend() && old->status == u"complete"_q) {
+					video.entry = *old;
+				}
+			}
+			job.needsSave = true;
+		});
+	});
+}
+
+void VideoManager::Impl::richMedia(
 		Job &job,
 		FullMsgId origin,
-		const MTPMessageMedia &value,
+		const MTPRichMessage &message,
 		bool requiresBypass) {
-	if (value.type() == mtpc_messageMediaPaidMedia) {
-		for (const auto &extended : value.c_messageMediaPaidMedia().vextended_media().v) {
-			if (extended.type() == mtpc_messageExtendedMedia) {
-				media(job, origin, extended.c_messageExtendedMedia().vmedia(), requiresBypass);
-			} else if (extended.c_messageExtendedMediaPreview().vvideo_duration()) {
+	const auto &data = message.data();
+	const auto &documents = data.vdocuments().v;
+	const auto selection = SelectPageVideos(documents, data.vblocks().v, job.automation);
+	if (selection.ambiguousDocument) {
+		job.blockMediaScan(AutomationExport::AmbiguousDocument);
+		return;
+	}
+	job.manifest.unavailable += selection.unavailable;
+	for (const auto index : selection.videos) {
+		scanDocument(job, origin, documents[index], requiresBypass, true, true);
+	}
+}
+
+MessageVideoMedia VideoManager::Impl::mediaVisitor(Job &job, FullMsgId origin) {
+	return {
+		job.automation,
+		[this, &job, origin](const MTPDocument &value, bool restricted, bool videoExpected) {
+			scanDocument(job, origin, value, restricted, videoExpected, false);
+		},
+		[&job] { ++job.manifest.unavailable; },
+		[&job] {
+			if (job.automation) {
+				job.hasStoryAttachment = true;
+			}
+			return job.hasStoryAttachment;
+		},
+		[&job] {
+			if (job.automation) {
+				job.partialWebPage = true;
+				job.state = State::Failed;
+			}
+			return job.automation;
+		},
+		[&job](AutomationExport reason) { job.blockMediaScan(reason); },
+		[&job, origin](quint64 pollId, bool restricted, bool reload) {
+			if (reload) {
+				job.quizSolutions.enqueue({ origin.msg, pollId, restricted });
+			} else {
+				job.quizIncomplete = true;
 				++job.manifest.unavailable;
 			}
+		},
+	};
+}
+
+void VideoManager::Impl::scanMessageMedia(
+		Job &job,
+		FullMsgId origin,
+		const MTPMessage &message,
+		bool requiresBypass) {
+	auto visitor = mediaVisitor(job, origin);
+	message.match([&](const MTPDmessage &data) {
+		const auto restricted = requiresBypass || data.is_noforwards();
+		if (const auto media = data.vmedia()) {
+			visitor.scan(*media, restricted, true);
 		}
-		return;
-	}
-	if (value.type() != mtpc_messageMediaDocument) {
-		return;
-	}
-	const auto &data = value.c_messageMediaDocument();
-	const auto mtp = data.vdocument();
-	if (!mtp || mtp->type() != mtpc_document) {
-		if (data.is_video() || data.is_round()) {
+		visitor.scan(data.vreply_to(), restricted);
+		if (data.is_video_processing_pending()) {
 			++job.manifest.unavailable;
 		}
+	}, [&](const MTPDmessageService &data) {
+		visitor.scan(data.vaction(), requiresBypass);
+		visitor.scan(data.vreply_to(), requiresBypass);
+	}, [](const MTPDmessageEmpty &) {
+	});
+}
+
+void VideoManager::Impl::scanDocument(
+		Job &job,
+		FullMsgId origin,
+		const MTPDocument &value,
+		bool requiresBypass,
+		bool expectedVideo,
+		bool rich) {
+	const auto description = DescribeDocument(value, job.automation);
+	if (description.kind == VideoRich::Kind::Ambiguous) {
+		job.blockMediaScan(AutomationExport::AmbiguousDocument);
+		return;
+	} else if (description.kind == VideoRich::Kind::Other && !expectedVideo) {
+		return;
+	} else if (description.kind != VideoRich::Kind::Video || !description.id) {
+		++job.manifest.unavailable;
 		return;
 	}
-	const auto document = _session->data().processDocument(*mtp);
-	if (!document->isVideoFile()
-		&& !document->isVideoMessage()
-		&& !document->mimeString().startsWith(u"video/"_q)) {
+	const auto &entry = value.c_document();
+	if (entry.vsize().v <= 0 || entry.vdc_id().v <= 0 || !entry.vaccess_hash().v) {
+		++job.manifest.unavailable;
 		return;
 	}
+	const auto document = _session->data().processDocument(entry);
+	if (document->size != entry.vsize().v) {
+		++job.manifest.unavailable;
+		return;
+	}
+	addVideo(job, origin, document, requiresBypass, rich);
+}
+
+void VideoManager::Impl::addVideo(
+		Job &job,
+		FullMsgId origin,
+		not_null<DocumentData*> document,
+		bool requiresBypass,
+		bool rich) {
 	if (requiresBypass && !_session->settings().bypassCopyProtection()) {
 		++job.manifest.unavailable;
 		return;
@@ -591,15 +1548,23 @@ void VideoManager::Impl::media(
 		u"pending"_q,
 	};
 	const auto key = VideoFiles::Key(entry);
-	if (job.discovered.contains(key)) {
+	const auto seen = job.discovered.constFind(key);
+	if (seen != job.discovered.cend()) {
+		if (*seen != entry.size) {
+			++job.manifest.unavailable;
+		}
 		return;
 	}
-	job.discovered.insert(key);
+	job.discovered.insert(key, entry.size);
 	entry.name = VideoFiles::FileName(entry, document->filename());
 	const auto old = job.manifest.entries.constFind(key);
+	if (job.rescan) {
+		job.changed |= old == job.manifest.entries.cend() || old->size != entry.size;
+		return;
+	}
 	if (old != job.manifest.entries.cend() && old->size == entry.size) {
 		entry.name = old->name;
-		if (old->status == u"complete"_q) {
+		if (!job.automation && old->status == u"complete"_q) {
 			entry.status = old->status;
 			entry.sha256 = old->sha256;
 			_completed.insert(document->id, QDir(job.folder).filePath(entry.name));
@@ -608,18 +1573,62 @@ void VideoManager::Impl::media(
 	job.videos.push_back({
 		std::move(entry),
 		document,
-		origin,
+		rich ? Data::FileOrigin(Data::FileOriginRichMessage{ origin }) : Data::FileOrigin(origin),
 		0,
-		requiresBypass || (data.vttl_seconds() != nullptr),
+		requiresBypass,
 	});
 }
 
+void VideoManager::Impl::beginIO(Job &job) {
+	job.ioPending = true;
+	if (job.automation) {
+		job.waits.observe(AutomationData::WaitReason::ExportFile, true, _clock.elapsed());
+	}
+}
+
+void VideoManager::Impl::endIO(Job &job) {
+	job.ioPending = false;
+	job.waits.clear(AutomationData::WaitReason::ExportFile);
+	if (!job.waitFailure.isEmpty()) {
+		job.lock = nullptr;
+	}
+}
+
 void VideoManager::Impl::pump() {
+	using AutomationData::WaitReason;
+	const auto now = _clock.elapsed();
 	auto scans = 0;
 	auto active = 0;
+	const auto failWait = [&](Job &job, WaitReason reason) {
+		if (job.current >= 0 && !job.loader) {
+			_activeDocuments.remove(job.videos[job.current].document->id);
+			++job.generation;
+			job.current = -1;
+		}
+		stop(job, State::Failed);
+		job.needsSave = false;
+		job.waitFailure = AutomationData::WaitDetail(reason);
+		if (!job.ioPending) {
+			job.lock = nullptr;
+		}
+	};
 	for (const auto &job : _jobs) {
+		if (const auto timeout = job->waits.expired(now)) {
+			failWait(*job, timeout->reason == WaitReason::DownloadSlot
+				? job->downloadBlocker : timeout->reason);
+		}
+		if (job->request && job->scanRetry.expired(now)) {
+			_api.request(base::take(job->request)).cancel();
+			(void)finishScanRequest(*job);
+		}
+		if (job->automation && job->loader && !job->loader->finished()
+			&& job->downloadProgress.stalled(job->loader->currentOffset(), now)) {
+			job->loading.destroy();
+			job->loader->cancel();
+			finish(*job, job->generation, kDownloadTimeout.toString(), false);
+		}
 		scans += (job->request != 0);
-		active += (job->loader != nullptr || job->ioPending);
+		active += (job->loader != nullptr || (job->ioPending && job->waitFailure.isEmpty()));
 		if (job->needsSave && !job->ioPending && !job->loader) {
 			save(*job);
 		}
@@ -627,32 +1636,46 @@ void VideoManager::Impl::pump() {
 	for (auto i = 0; i != int(_jobs.size()); ++i) {
 		const auto index = (_roundRobin + i) % int(_jobs.size());
 		auto &job = *_jobs[index];
-		if (job.ioPending || job.waitUntil > _clock.elapsed()) {
+		if (job.ioPending || job.waitUntil > now) {
 			continue;
 		}
-		if (job.state == State::Scanning && !job.request && scans < kParallelScans) {
+		const auto scanQueued = job.state == State::Scanning && !job.request;
+		if (job.automation) {
+			job.waits.observe(WaitReason::ScanSlot, scanQueued && scans >= kParallelScans, now);
+		}
+		if (scanQueued && scans < kParallelScans) {
 			scan(job);
 			++scans;
 		}
-		if ((job.state == State::Downloading || job.state == State::Scanning)
-			&& !job.loader) {
+		if (!job.rescan && (job.state == State::Downloading
+			|| (!job.automation && job.state == State::Scanning)) && !job.loader) {
 			auto next = -1;
 			auto pending = false;
+			auto heldByManual = false;
 			auto failed = job.manifest.unavailable > 0;
 			for (auto j = 0; j != int(job.videos.size()); ++j) {
 				const auto &video = job.videos[j];
 				failed |= (video.entry.status == u"failed"_q);
 				if (video.entry.status == u"pending"_q) {
 					pending = true;
-					if (next < 0 && !_activeDocuments.contains(video.document->id)) {
+					const auto owner = _activeDocuments.value(video.document->id);
+					heldByManual |= owner && !owner->automation;
+					if (next < 0 && !owner) {
 						next = j;
 					}
 				}
 			}
+			const auto canDownload = next >= 0 && active < kParallelDownloads;
+			// One clock for the entire wait, even if the competing resource changes.
+			if (job.automation) {
+				job.downloadBlocker = next >= 0 ? WaitReason::DownloadSlot
+					: heldByManual ? WaitReason::ManualDocument : WaitReason::Document;
+				job.waits.observe(WaitReason::DownloadSlot, pending && !canDownload, now);
+			}
 			if (!pending && job.manifest.scanComplete) {
 				job.state = failed ? State::Failed : State::Complete;
 				job.needsSave = true;
-			} else if (next >= 0 && active < kParallelDownloads) {
+			} else if (canDownload) {
 				download(job, next);
 				++active;
 			}
@@ -665,7 +1688,8 @@ void VideoManager::Impl::pump() {
 		return job->state == State::Preparing
 			|| job->state == State::Scanning
 			|| job->state == State::Downloading
-			|| job->ioPending;
+			|| job->ioPending
+			|| job->needsSave;
 	});
 	base::UpdatePowerSaveBlocker(
 		_keepAwake,
@@ -680,7 +1704,7 @@ void VideoManager::Impl::pump() {
 
 void VideoManager::Impl::download(Job &job, int index) {
 	job.current = index;
-	_activeDocuments.insert(job.videos[index].document->id);
+	_activeDocuments.insert(job.videos[index].document->id, &job);
 	const auto generation = ++job.generation;
 	auto &video = job.videos[index];
 	if (!_session->settings().bypassCopyProtection()
@@ -689,8 +1713,13 @@ void VideoManager::Impl::download(Job &job, int index) {
 		return;
 	}
 	const auto path = QDir(job.folder).filePath(video.entry.name);
-	const auto saved = _completed.value(video.document->id);
-	const auto reuse = saved.isEmpty() ? video.document->filepath(true) : saved;
+	const auto reuse = [&] {
+		if (job.automation) {
+			return QString();
+		}
+		const auto saved = _completed.value(video.document->id);
+		return saved.isEmpty() ? video.document->filepath(true) : saved;
+	}();
 	const auto cancelled = job.cancelled;
 	const auto size = video.entry.size;
 	auto manifest = job.manifest;
@@ -700,7 +1729,7 @@ void VideoManager::Impl::download(Job &job, int index) {
 	const auto key = VideoFiles::Key(video.entry);
 	const auto folder = job.folder;
 	const auto partial = path + '.' + QUuid::createUuid().toString(QUuid::WithoutBraces) + u".partial"_q;
-	job.ioPending = true;
+	beginIO(job);
 	_workers.start([=, &job, weak = base::make_weak(this)]() mutable {
 		auto error = QString();
 		auto copied = false;
@@ -718,13 +1747,13 @@ void VideoManager::Impl::download(Job &job, int index) {
 			} else {
 				error = VideoFiles::Write(folder, manifest);
 				if (error.isEmpty()) {
-					error = VideoFiles::Copy(reuse, path, size, *cancelled, entry.sha256);
+					error = VideoFiles::Copy(reuse, path, size, *cancelled, entry.sha256, manifest.privateFiles);
 				}
 			}
 			copied = error.isEmpty();
 		}
 		crl::on_main(weak, [=, &job] {
-			job.ioPending = false;
+			endIO(job);
 			if (generation != job.generation) {
 				return;
 			}
@@ -741,6 +1770,7 @@ void VideoManager::Impl::download(Job &job, int index) {
 			}
 			auto &video = job.videos[job.current];
 			++video.attempts;
+			job.downloadProgress.start(_clock.elapsed());
 			job.loader = std::make_unique<mtpFileLoader>(
 				_session,
 				video.document->videoPreloadLocation(),
@@ -784,7 +1814,7 @@ void VideoManager::Impl::finish(
 	auto &video = job.videos[job.current];
 	const auto path = QDir(job.folder).filePath(video.entry.name);
 	if (publish) {
-		job.ioPending = true;
+		beginIO(job);
 		const auto size = video.entry.size;
 		auto manifest = job.manifest;
 		for (const auto &video : job.videos) {
@@ -805,14 +1835,17 @@ void VideoManager::Impl::finish(
 			} else {
 				error = VideoFiles::Write(folder, manifest);
 				if (error.isEmpty()) {
-					error = VideoFiles::Publish(partial, path, size);
+					error = VideoFiles::Publish(partial, path, size, manifest.privateFiles);
 				}
 			}
 			if (!error.isEmpty()) {
 				QFile::remove(partial);
 			}
 			crl::on_main(weak, [=, &job] {
-				job.ioPending = false;
+				endIO(job);
+				if (generation != job.generation || job.current < 0) {
+					return;
+				}
 				job.videos[job.current].entry.sha256 = entry.sha256;
 				finish(job, generation, error, false);
 			});
@@ -821,22 +1854,36 @@ void VideoManager::Impl::finish(
 	}
 	video.entry.error = error;
 	_activeDocuments.remove(video.document->id);
+	if (error == VideoFiles::ManifestTooLargeError()) {
+		job.state = State::Failed;
+		job.error = error;
+		job.current = -1;
+		job.needsSave = false;
+		return;
+	}
 	if (error.isEmpty()) {
 		video.entry.status = u"complete"_q;
-		_completed.insert(video.document->id, path);
-		video.document->setLocation(Core::FileLocation(path));
-		_session->local().writeFileLocation(video.document->mediaKey(), Core::FileLocation(path));
-	} else if (error == u"Telegram could not download this video."_q && video.attempts < kMaxAttempts) {
+		if (!job.automation) {
+			_completed.insert(video.document->id, path);
+			video.document->setLocation(Core::FileLocation(path));
+			_session->local().writeFileLocation(video.document->mediaKey(), Core::FileLocation(path));
+		}
+	} else if ((error == u"Telegram could not download this video."_q || error == kDownloadTimeout)
+		&& video.attempts < kMaxAttempts) {
 		job.waitUntil = _clock.elapsed() + 2000 * video.attempts;
 	} else if (error != u"Cancelled"_q) {
 		video.entry.status = u"failed"_q;
+		if (error == kDownloadTimeout) {
+			job.state = State::Failed;
+		}
 	}
 	job.current = -1;
 	job.needsSave = true;
 }
 
 void VideoManager::Impl::save(Job &job) {
-	if (!job.lock || !job.lock->isLocked()) {
+	if (job.rescan || (job.automation && !job.manifest.scanComplete)
+		|| !job.lock || !job.lock->isLocked()) {
 		job.needsSave = false;
 		return;
 	}
@@ -846,21 +1893,27 @@ void VideoManager::Impl::save(Job &job) {
 	job.manifest.state = StateKey(job.state);
 	const auto manifest = job.manifest;
 	const auto folder = job.folder;
-	job.ioPending = true;
+	beginIO(job);
 	job.needsSave = false;
 	_workers.start([=, &job, weak = base::make_weak(this)] {
-		const auto error = VideoFiles::Write(folder, manifest);
+		const auto config = manifest.privateFiles ? std::nullopt : AutomationDisk::ReadConfig();
+		const auto error = (config && AutomationDisk::InAutomationRoot(config->root, folder))
+			? u"Choose a folder outside the automation directory."_q
+			: VideoFiles::Write(folder, manifest);
 		crl::on_main(weak, [=, &job] {
-			job.ioPending = false;
+			endIO(job);
 			if (!error.isEmpty()) {
 				job.state = State::Failed;
-				job.error = u"Could not save the export manifest: "_q + error;
+				job.error = (error == VideoFiles::ManifestTooLargeError())
+					? error : u"Could not save the export manifest: "_q + error;
 			}
 		});
 	});
 }
 
 void VideoManager::Impl::stop(Job &job, State state) {
+	job.scanRetry.received();
+	job.waits = {};
 	job.state = state;
 	job.cancelled->store(true);
 	if (job.request) {
@@ -882,8 +1935,12 @@ void VideoManager::Impl::resume(Job &job) {
 		return;
 	}
 	job.cancelled = std::make_shared<std::atomic<bool>>(false);
-	job.state = job.manifest.scanComplete ? State::Downloading : State::Scanning;
+	const auto scanned = job.source == int(job.sources.size());
+	job.state = scanned ? State::Downloading : State::Scanning;
 	job.error.clear();
+	if (scanned && job.automation && !job.manifest.scanComplete) {
+		validateDiscovered(job);
+	}
 	job.needsSave = true;
 	pump();
 	refresh();
@@ -937,7 +1994,7 @@ void VideoManager::Impl::refresh() {
 			job.speedBytes = bytes;
 			job.speedTime = now;
 		}
-		auto status = VideoStateText(job.state);
+		auto status = VideoStateText(job.attention ? State::Failed : job.state);
 		if (job.waitUntil > now) {
 			status += u" ("_q + QString::number((job.waitUntil - now + 999) / 1000) + u" s)"_q;
 		}
@@ -953,7 +2010,9 @@ void VideoManager::Impl::refresh() {
 			details += u" · "_q + Bytes(qint64(job.speed)) + u"/s · ~"_q
 				+ QString::number(int((bytesTotal - bytes) / job.speed / 60.) + 1) + u" min"_q;
 		}
-		if (!job.error.isEmpty()) {
+		if (job.attention && !job.attention->isEmpty()) {
+			details += u" · "_q + *job.attention;
+		} else if (!job.error.isEmpty()) {
 			details += u" · "_q + job.error;
 		} else if (!firstError.isEmpty()) {
 			details += u" · "_q + firstError;
@@ -967,7 +2026,7 @@ void VideoManager::Impl::refresh() {
 		_table->item(row, 3)->setText(details);
 		_table->item(row, 3)->setToolTip(details + '\n' + job.folder);
 		const auto progress = static_cast<QProgressBar*>(_table->cellWidget(row, 2));
-		progress->setRange(0, job.manifest.scanComplete ? 1000 : 0);
+		progress->setRange(0, (job.attention || job.manifest.scanComplete) ? 1000 : 0);
 		progress->setValue(bytesTotal ? int(bytes * 1000 / bytesTotal) : 0);
 		total += job.videos.size();
 		doneTotal += done;
@@ -978,10 +2037,10 @@ void VideoManager::Impl::refresh() {
 	_pause->setText(job && job->state == State::Paused
 		? tr::lng_video_export_resume(tr::now)
 		: tr::lng_video_export_pause(tr::now));
-	_pause->setEnabled(job && !job->ioPending
+	_pause->setEnabled(job && !job->automation && !job->ioPending
 		&& (job->state == State::Scanning || job->state == State::Downloading || job->state == State::Paused));
-	_cancel->setEnabled(job && job->state != State::Complete && job->state != State::Cancelled);
-	_retry->setEnabled(job && !job->ioPending && !job->loader && !job->request
+	_cancel->setEnabled(job && !job->automation && job->state != State::Complete && job->state != State::Cancelled);
+	_retry->setEnabled(job && !job->automation && !job->ioPending && !job->loader && !job->request
 		&& (job->state == State::Failed || job->state == State::Cancelled));
 }
 
@@ -1001,7 +2060,7 @@ void VideoManager::Impl::refreshStates() {
 	}
 	auto current = VideoExportStates();
 	for (const auto &job : _jobs) {
-		auto state = job->state;
+		auto state = job->attention ? State::Failed : job->state;
 		if (job->manifest.unavailable || ranges::any_of(job->videos, [](const Video &video) {
 			return video.entry.status == u"failed"_q;
 		})) {
@@ -1047,6 +2106,41 @@ void VideoManager::chooseFolder(not_null<PeerData*> peer) {
 
 void VideoManager::show() {
 	_impl->show();
+}
+
+AutomationStart VideoManager::startAutomation(
+		not_null<PeerData*> peer,
+		const QString &folder,
+		bool rescan,
+		bool partialHistory) {
+	return _impl->startAutomation(peer, folder, rescan, partialHistory);
+}
+
+bool VideoManager::automationFoundStoryAttachment(const QString &folder) const {
+	return _impl->automationFoundStoryAttachment(folder);
+}
+
+bool VideoManager::manualExportOwns(const QString &folder) const {
+	return _impl->manualExportOwns(folder);
+}
+
+void VideoManager::stopAutomation(const QString &folder) {
+	_impl->stopAutomation(folder);
+}
+
+void VideoManager::setAutomationAttention(
+		not_null<PeerData*> peer,
+		const QString &folder,
+		const QString &detail) {
+	_impl->setAutomationAttention(peer, folder, detail);
+}
+
+AutomationExport VideoManager::automationResult(
+		const QString &folder,
+		int &maxId,
+		AutomationData::ChannelScanVersion &channelVersion,
+		QString *waitFailure) const {
+	return _impl->automationResult(folder, maxId, channelVersion, waitFailure);
 }
 
 VideoExportState VideoManager::state(not_null<PeerData*> peer) const {

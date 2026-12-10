@@ -7,10 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_updates.h"
 
+#include "export/export_automation.h"
+
 #include "api/api_authorizations.h"
+#include "api/api_channel_difference.h"
 #include "api/api_user_names.h"
 #include "api/api_chat_participants.h"
 #include "api/api_global_privacy.h"
+#include "api/api_poll_answer_updates.h"
 #include "api/api_ringtones.h"
 #include "api/api_text_entities.h"
 #include "api/api_user_privacy.h"
@@ -225,6 +229,42 @@ bool HasForceLogoutNotification(const MTPUpdates &updates) {
 	return false;
 }
 
+void ObserveDraftUpdates(
+		Export::Automation *automation,
+		const MTPUpdates &updates) {
+	if (!automation) {
+		return;
+	}
+	const auto observe = [&](const MTPUpdate &update) {
+		if (update.type() != mtpc_updateDraftMessage) {
+			return;
+		}
+		const auto &data = update.c_updateDraftMessage();
+		if (data.vtop_msg_id() || data.vsaved_peer_id()
+			|| data.vdraft().type() != mtpc_draftMessage) {
+			return;
+		}
+		const auto &draft = data.vdraft().c_draftMessage();
+		automation->cloudDraftChanged(
+			peerFromMTP(data.vpeer()),
+			draft.vdate().v,
+			qs(draft.vmessage()));
+	};
+	const auto observeAll = [&](const MTPVector<MTPUpdate> &list) {
+		for (const auto &update : list.v) {
+			observe(update);
+		}
+	};
+	updates.match([&](const MTPDupdates &data) {
+		observeAll(data.vupdates());
+	}, [&](const MTPDupdatesCombined &data) {
+		observeAll(data.vupdates());
+	}, [&](const MTPDupdateShort &data) {
+		observe(data.vupdate());
+	}, [](const auto &) {
+	});
+}
+
 } // namespace
 
 Updates::Updates(not_null<Main::Session*> session)
@@ -299,6 +339,10 @@ void Updates::checkLastUpdate(bool afterSleep) {
 void Updates::feedUpdateVector(
 		const MTPVector<MTPUpdate> &updates,
 		SkipUpdatePolicy policy) {
+	if (policy == SkipUpdatePolicy::SkipMessageIds && HasPollAnswerChange(updates)) {
+		// Difference responses deliver these updates outside applyUpdates().
+		_historyMediaChanges.fire_copy(PeerId());
+	}
 	auto list = updates.v;
 	const auto hasGroupCallParticipantUpdates = ranges::contains(
 		list,
@@ -387,10 +431,28 @@ void Updates::setState(int32 pts, int32 date, int32 qts, int32 seq) {
 	}
 }
 
+bool IsHistoryAccessError(const MTP::Error &error) {
+	const auto type = error.type();
+	return type == u"CHANNEL_PRIVATE"_q
+		|| type == u"CHANNEL_PUBLIC_GROUP_NA"_q
+		|| type == u"CHANNEL_INVALID"_q
+		|| type == u"PEER_ID_INVALID"_q
+		|| type == u"CHAT_ID_INVALID"_q
+		|| type == u"CHAT_FORBIDDEN"_q
+		|| type == u"FROZEN_PARTICIPANT_MISSING"_q
+		|| type == u"USER_BANNED_IN_CHANNEL"_q
+		|| type == u"USER_NOT_PARTICIPANT"_q;
+}
+
+bool Updates::channelHistoryInaccessible(PeerId peer) const {
+	return _inaccessibleChannelHistories.contains(peer);
+}
+
 void Updates::channelDifferenceDone(
 		not_null<ChannelData*> channel,
 		const MTPupdates_ChannelDifference &difference) {
 	_channelFailDifferenceTimeout.remove(channel);
+	_inaccessibleChannelHistories.remove(channel->id);
 
 	const auto timeout = difference.match([&](const auto &data) {
 		return data.vtimeout().value_or_empty();
@@ -398,6 +460,7 @@ void Updates::channelDifferenceDone(
 	const auto isFinal = difference.match([&](const auto &data) {
 		return data.is_final();
 	});
+	ReportIncompleteChannelDifference(*this, channel->id, difference, isFinal);
 	difference.match([&](const MTPDupdates_channelDifferenceEmpty &data) {
 		channel->ptsInit(data.vpts().v);
 	}, [&](const MTPDupdates_channelDifferenceTooLong &data) {
@@ -428,14 +491,16 @@ void Updates::channelDifferenceDone(
 		channel->ptsInit(data.vpts().v);
 	});
 
-	channel->ptsSetRequesting(false);
-
 	if (!isFinal) {
+		channel->ptsSetRequesting(false);
 		MTP_LOG(0, ("getChannelDifference "
 			"{ good - after not final channelDifference was received }%1"
 			).arg(_session->mtp().isTestMode() ? " TESTMODE" : ""));
 		getChannelDifference(channel);
-	} else if (inActiveChats(channel)) {
+		return;
+	}
+	channel->ptsFinishDifference();
+	if (inActiveChats(channel)) {
 		channel->ptsSetWaitingForShortPoll(timeout
 			? (timeout * crl::time(1000))
 			: kWaitForChannelGetDifference);
@@ -452,6 +517,9 @@ void Updates::feedChannelDifference(
 	_handlingChannelDifference = true;
 	applyConvertToScheduledOnSend(data.vother_updates());
 	feedMessageIds(data.vother_updates());
+	for (const auto &message : data.vnew_messages().v) {
+		notifyMessageHistoryChanged(message);
+	}
 	session().data().processMessages(
 		data.vnew_messages(),
 		NewMessageType::Unread);
@@ -464,10 +532,14 @@ void Updates::feedChannelDifference(
 void Updates::channelDifferenceFail(
 		not_null<ChannelData*> channel,
 		const MTP::Error &error) {
+	notifyHistorySyncGap(channel->id);
 	LOG(("RPC Error in getChannelDifference: %1 %2: %3").arg(
 		QString::number(error.code()),
 		error.type(),
 		error.description()));
+	if (IsHistoryAccessError(error)) {
+		_inaccessibleChannelHistories.insert(channel->id);
+	}
 	failDifferenceStartTimerFor(channel);
 }
 
@@ -477,7 +549,7 @@ void Updates::stateDone(const MTPupdates_State &state) {
 
 	_lastUpdateTime = crl::now();
 	_noUpdatesTimer.callOnce(kNoUpdatesTimeout);
-	_ptsWaiter.setRequesting(false);
+	_ptsWaiter.finishDifference(nullptr);
 
 	session().api().requestDialogs();
 	updateOnline();
@@ -494,9 +566,10 @@ void Updates::differenceDone(const MTPupdates_Difference &result) {
 		_lastUpdateTime = crl::now();
 		_noUpdatesTimer.callOnce(kNoUpdatesTimeout);
 
-		_ptsWaiter.setRequesting(false);
+		_ptsWaiter.finishDifference(nullptr);
 	} break;
 	case mtpc_updates_differenceSlice: {
+		notifyHistorySyncGap(PeerId());
 		const auto &d = result.c_updates_differenceSlice();
 		feedDifference(d.vusers(), d.vchats(), d.vnew_messages(), d.vother_updates());
 
@@ -517,9 +590,27 @@ void Updates::differenceDone(const MTPupdates_Difference &result) {
 		stateDone(d.vstate());
 	} break;
 	case mtpc_updates_differenceTooLong: {
-		LOG(("API Error: updates.differenceTooLong is not supported by Telegram Desktop!"));
+		if (const auto automation = _session->automation()) {
+			automation->accountUpdateGap();
+		}
+		_recoveringState = true;
+		requestStateAfterGap();
 	} break;
 	};
+}
+
+void Updates::requestStateAfterGap() {
+	_getDifferenceTimeAfterFail = 0;
+	api().request(MTPupdates_GetState()
+	).done([=](const MTPupdates_State &state) {
+		_recoveringState = false;
+		_failDifferenceTimeout = 1;
+		_byMinChannelTimer.cancel();
+		stateDone(state);
+		getDifference();
+	}).fail([=](const MTP::Error &error) {
+		differenceFail(error);
+	}).send();
 }
 
 bool Updates::whenGetDiffChanged(
@@ -617,11 +708,15 @@ void Updates::feedDifference(
 	session().data().processChats(chats);
 	applyConvertToScheduledOnSend(other);
 	feedMessageIds(other);
+	for (const auto &message : msgs.v) {
+		notifyMessageHistoryChanged(message);
+	}
 	session().data().processMessages(msgs, NewMessageType::Unread);
 	feedUpdateVector(other, SkipUpdatePolicy::SkipMessageIds);
 }
 
 void Updates::differenceFail(const MTP::Error &error) {
+	notifyHistorySyncGap(PeerId());
 	LOG(("RPC Error in getDifference: %1 %2: %3").arg(
 		QString::number(error.code()),
 		error.type(),
@@ -661,6 +756,8 @@ void Updates::getDifferenceAfterFail() {
 	if (_getDifferenceTimeAfterFail) {
 		if (_getDifferenceTimeAfterFail > now) {
 			wait = _getDifferenceTimeAfterFail - now;
+		} else if (_recoveringState) {
+			requestStateAfterGap();
 		} else {
 			_ptsWaiter.setRequesting(false);
 			MTP_LOG(0, ("getDifference "
@@ -700,6 +797,7 @@ void Updates::getDifference() {
 	_getDifferenceTimeAfterFail = 0;
 
 	_ptsWaiter.setRequesting(true);
+	notifyHistorySyncGap(PeerId());
 
 	api().request(MTPupdates_GetDifference(
 		MTP_flags(0),
@@ -714,6 +812,10 @@ void Updates::getDifference() {
 	}).fail([=](const MTP::Error &error) {
 		differenceFail(error);
 	}).send();
+}
+
+void Updates::synchronizeChannelHistory(not_null<ChannelData*> channel) {
+	getChannelDifference(channel, ChannelDifferenceRequest::PtsGapOrShortPoll);
 }
 
 void Updates::getChannelDifference(
@@ -731,6 +833,9 @@ void Updates::getChannelDifference(
 		_whenGetDiffAfterFail.remove(channel);
 	}
 
+	if (channel->ptsWaitingForSkipped()) {
+		notifyHistorySyncGap(channel->id);
+	}
 	channel->ptsSetRequesting(true);
 
 	auto filter = MTP_channelMessagesFilterEmpty();
@@ -794,6 +899,7 @@ void Updates::requestChannelRangeDifference(not_null<History*> history) {
 	const auto channel = history->peer->asChannel();
 	if (const auto requestId = _rangeDifferenceRequests.take(channel)) {
 		api().request(*requestId).cancel();
+		notifyHistorySyncGap(channel->id);
 	}
 	const auto range = history->rangeForDifferenceRequest();
 	if (!(range.from < range.till) || !channel->pts()) {
@@ -830,6 +936,7 @@ void Updates::channelRangeDifferenceSend(
 		channelRangeDifferenceDone(channel, range, result);
 	}).fail([=] {
 		_rangeDifferenceRequests.remove(channel);
+		notifyHistorySyncGap(channel->id);
 	}).send();
 	_rangeDifferenceRequests.emplace(channel, requestId);
 }
@@ -838,6 +945,7 @@ void Updates::channelRangeDifferenceDone(
 		not_null<ChannelData*> channel,
 		MsgRange range,
 		const MTPupdates_ChannelDifference &result) {
+	notifyHistorySyncGap(channel->id);
 	auto nextRequestPts = int32(0);
 	auto isFinal = true;
 
@@ -895,10 +1003,12 @@ void Updates::mtpUpdateReceived(const MTPUpdates &updates) {
 	Core::App().checkAutoLock();
 	_lastUpdateTime = crl::now();
 	_noUpdatesTimer.callOnce(kNoUpdatesTimeout);
+	ObserveDraftUpdates(_session->automation(), updates);
 	if (!requestingDifference()
 		|| HasForceLogoutNotification(updates)) {
 		applyUpdates(updates);
 	} else {
+		notifyHistorySyncGap(PeerId());
 		applyGroupCallParticipantUpdates(updates);
 	}
 }
@@ -972,6 +1082,10 @@ void Updates::applyGroupCallParticipantUpdates(const MTPUpdates &updates) {
 
 int32 Updates::pts() const {
 	return _ptsWaiter.current();
+}
+
+int32 Updates::seq() const {
+	return _updatesSeq;
 }
 
 void Updates::updateOnline(crl::time lastNonIdleTime) {
@@ -1209,10 +1323,44 @@ void Updates::handleEmojiInteraction(
 	window->emojiInteractions().seenOutgoing(peer, emoticon);
 }
 
+void Updates::notifyHistoryChanged(PeerId peer) {
+	_historyChanges.fire_copy(peer);
+}
+
+void Updates::notifyMessageHistoryChanged(const MTPMessage &message) {
+	notifyHistoryChanged(PeerFromMessage(message));
+	if (HasPollAnswerChange(message)) {
+		// A rescan may have started since the update was received.
+		_historyMediaChanges.fire_copy(PeerId());
+	}
+}
+
+rpl::producer<PeerId> Updates::historyChanges() const {
+	return _historyChanges.events();
+}
+
+void Updates::notifyWebPageChanged() {
+	// The preview is shared by messages across the account.
+	_historyMediaChanges.fire_copy(PeerId());
+}
+
+rpl::producer<PeerId> Updates::historyMediaChanges() const {
+	return _historyMediaChanges.events();
+}
+
+void Updates::notifyHistorySyncGap(PeerId peer) {
+	_historySyncGaps.fire_copy(peer);
+}
+
+rpl::producer<PeerId> Updates::historySyncGaps() const {
+	return _historySyncGaps.events();
+}
+
 void Updates::applyUpdatesNoPtsCheck(const MTPUpdates &updates) {
 	switch (updates.type()) {
 	case mtpc_updateShortMessage: {
 		const auto &d = updates.c_updateShortMessage();
+		notifyHistoryChanged(peerFromUser(d.vuser_id()));
 		const auto flags = mtpCastFlags(d.vflags().v)
 			| MTPDmessage::Flag::f_from_id;
 		_session->data().addNewMessage(
@@ -1260,6 +1408,7 @@ void Updates::applyUpdatesNoPtsCheck(const MTPUpdates &updates) {
 
 	case mtpc_updateShortChatMessage: {
 		const auto &d = updates.c_updateShortChatMessage();
+		notifyHistoryChanged(peerFromChat(d.vchat_id()));
 		const auto flags = mtpCastFlags(d.vflags().v)
 			| MTPDmessage::Flag::f_from_id;
 		_session->data().addNewMessage(
@@ -1316,6 +1465,7 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 	switch (update.type()) {
 	case mtpc_updateNewMessage: {
 		const auto &d = update.c_updateNewMessage();
+		notifyMessageHistoryChanged(d.vmessage());
 		auto needToAdd = true;
 		if (d.vmessage().type() == mtpc_message) { // index forwarded messages to links _overview
 			const auto &data = d.vmessage().c_message();
@@ -1384,10 +1534,9 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 		}
 	} break;
 
-	case mtpc_updateWebPage: {
-		const auto &d = update.c_updateWebPage();
-		Q_UNUSED(d); // Web page was updated anyway.
-	} break;
+	case mtpc_updateWebPage:
+	case mtpc_updateChannelWebPage:
+		break;
 
 	case mtpc_updateFolderPeers: {
 		const auto &data = update.c_updateFolderPeers();
@@ -1408,11 +1557,16 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 
 	case mtpc_updateDeleteMessages: {
 		const auto &d = update.c_updateDeleteMessages();
+		for (const auto &id : d.vmessages().v) {
+			const auto item = _session->data().nonChannelMessage(id.v);
+			notifyHistoryChanged(item ? item->history()->peer->id : PeerId());
+		}
 		_session->data().processNonChannelMessagesDeleted(d.vmessages().v);
 	} break;
 
 	case mtpc_updateNewChannelMessage: {
 		const auto &d = update.c_updateNewChannelMessage();
+		notifyMessageHistoryChanged(d.vmessage());
 		auto needToAdd = true;
 		if (d.vmessage().type() == mtpc_message) { // index forwarded messages to links _overview
 			const auto &data = d.vmessage().c_message();
@@ -1432,6 +1586,7 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 
 	case mtpc_updateEditChannelMessage: {
 		const auto &d = update.c_updateEditChannelMessage();
+		notifyHistoryChanged(PeerFromMessage(d.vmessage()));
 		_session->data().updateEditedMessage(d.vmessage());
 	} break;
 
@@ -1448,16 +1603,13 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 
 	case mtpc_updateEditMessage: {
 		const auto &d = update.c_updateEditMessage();
+		notifyHistoryChanged(PeerFromMessage(d.vmessage()));
 		_session->data().updateEditedMessage(d.vmessage());
-	} break;
-
-	case mtpc_updateChannelWebPage: {
-		const auto &d = update.c_updateChannelWebPage();
-		Q_UNUSED(d); // Web page was updated anyway.
 	} break;
 
 	case mtpc_updateDeleteChannelMessages: {
 		const auto &d = update.c_updateDeleteChannelMessages();
+		notifyHistoryChanged(peerFromChannel(d.vchannel_id()));
 		_session->data().processMessagesDeleted(
 			peerFromChannel(d.vchannel_id().v),
 			d.vmessages().v);
@@ -1481,17 +1633,26 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 void Updates::applyUpdates(
 		const MTPUpdates &updates,
 		uint64 sentMessageRandomId) {
+	if (HasPollAnswerChange(updates)) {
+		// A source channel can defer or discard the update while a forwarded
+		// copy in another chat is already cleared for deletion.
+		_historyMediaChanges.fire_copy(PeerId());
+	}
 	const auto randomId = sentMessageRandomId;
 
 	switch (updates.type()) {
 	case mtpc_updates: {
 		const auto &d = updates.c_updates();
 		if (d.vseq().v) {
+			if (d.vseq().v != _updatesSeq + 1) {
+				ObserveDraftUpdates(_session->automation(), updates);
+			}
 			if (d.vseq().v <= _updatesSeq) {
 				return;
 			}
 			if (d.vseq().v > _updatesSeq + 1) {
 				_bySeqUpdates.emplace(d.vseq().v, updates);
+				notifyHistorySyncGap(PeerId());
 				_bySeqTimer.callOnce(PtsWaiter::kWaitForSkippedTimeout);
 				return;
 			}
@@ -1507,11 +1668,15 @@ void Updates::applyUpdates(
 	case mtpc_updatesCombined: {
 		const auto &d = updates.c_updatesCombined();
 		if (d.vseq_start().v) {
+			if (d.vseq_start().v != _updatesSeq + 1) {
+				ObserveDraftUpdates(_session->automation(), updates);
+			}
 			if (d.vseq_start().v <= _updatesSeq) {
 				return;
 			}
 			if (d.vseq_start().v > _updatesSeq + 1) {
 				_bySeqUpdates.emplace(d.vseq_start().v, updates);
+				notifyHistorySyncGap(PeerId());
 				_bySeqTimer.callOnce(PtsWaiter::kWaitForSkippedTimeout);
 				return;
 			}
@@ -1564,10 +1729,16 @@ void Updates::applyUpdates(
 	case mtpc_updateShortSentMessage: {
 		const auto &d = updates.c_updateShortSentMessage();
 		if (!IsServerMsgId(d.vid().v)) {
+			notifyHistorySyncGap(PeerId());
 			LOG(("API Error: Bad msgId got from server: %1").arg(d.vid().v));
 		} else if (randomId) {
 			const auto &owner = session().data();
 			const auto sent = owner.messageSentData(randomId);
+			if (sent.peerId) {
+				notifyHistoryChanged(sent.peerId);
+			} else {
+				notifyHistorySyncGap(PeerId());
+			}
 			const auto lookupMessage = [&] {
 				return sent.peerId
 					? owner.message(sent.peerId, d.vid().v)
@@ -1587,6 +1758,8 @@ void Updates::applyUpdates(
 				_session->data().fillMessagePeers(item->fullId(), d);
 				item->applySentMessage(sent.text, d, wasAlready);
 			}
+		} else {
+			notifyHistorySyncGap(PeerId());
 		}
 
 		if (updateAndApply(d.vpts().v, d.vpts_count().v, updates)) {
@@ -1628,6 +1801,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		const auto &d = update.c_updateNewChannelMessage();
 		auto channel = session().data().channelLoaded(peerToChannel(PeerFromMessage(d.vmessage())));
 		if (!requestingDifference() && !channel) {
+			notifyHistorySyncGap(PeerId());
 			MTP_LOG(0, ("getDifference "
 				"{ good - after not all data loaded in updateNewChannelMessage }%1"
 				).arg(_session->mtp().isTestMode() ? " TESTMODE" : ""));
@@ -1638,6 +1812,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		}
 		if (channel && !_handlingChannelDifference) {
 			if (channel->ptsRequesting()) { // skip global updates while getting channel difference
+				notifyHistorySyncGap(channel->id);
 				MTP_LOG(0, ("Skipping new channel message because getting the difference."));
 				return;
 			}
@@ -1704,6 +1879,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		const auto &d = update.c_updateChannelReadMessagesContents();
 		auto channel = session().data().channelLoaded(d.vchannel_id());
 		if (!channel) {
+			notifyHistorySyncGap(PeerId());
 			if (!_byMinChannelTimer.isActive()) {
 				// getDifference after timeout.
 				_byMinChannelTimer.callOnce(PtsWaiter::kWaitForSkippedTimeout);
@@ -1740,6 +1916,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 
 		if (channel && !_handlingChannelDifference) {
 			if (channel->ptsRequesting()) { // skip global updates while getting channel difference
+				notifyHistorySyncGap(channel->id);
 				MTP_LOG(0, ("Skipping channel message edit because getting the difference."));
 				return;
 			} else {
@@ -1756,6 +1933,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 
 		if (channel && !_handlingChannelDifference) {
 			if (channel->ptsRequesting()) { // skip global updates while getting channel difference
+				notifyHistorySyncGap(channel->id);
 				MTP_LOG(0, ("Skipping pinned channel messages because getting the difference."));
 				return;
 			} else {
@@ -1792,6 +1970,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 	case mtpc_updateMessageExtendedMedia: {
 		const auto &d = update.c_updateMessageExtendedMedia();
 		const auto peerId = peerFromMTP(d.vpeer());
+		_historyMediaChanges.fire_copy(peerId);
 		const auto msgId = d.vmsg_id().v;
 		if (const auto item = session().data().message(peerId, msgId)) {
 			item->applyEdition(d.vextended_media().v);
@@ -1872,6 +2051,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 
 		if (channel && !_handlingChannelDifference) {
 			if (channel->ptsRequesting()) { // skip global updates while getting channel difference
+				notifyHistorySyncGap(channel->id);
 				MTP_LOG(0, ("Skipping delete channel messages because getting the difference."));
 				return;
 			}
@@ -1935,6 +2115,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		const auto &d = update.c_updateWebPage();
 
 		// Update web page anyway.
+		notifyWebPageChanged();
 		session().data().processWebpage(d.vwebpage());
 		session().data().sendWebPageGamePollTodoListNotifications();
 
@@ -1945,12 +2126,14 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		const auto &d = update.c_updateChannelWebPage();
 
 		// Update web page anyway.
+		notifyWebPageChanged();
 		session().data().processWebpage(d.vwebpage());
 		session().data().sendWebPageGamePollTodoListNotifications();
 
 		auto channel = session().data().channelLoaded(d.vchannel_id());
 		if (channel && !_handlingChannelDifference) {
 			if (channel->ptsRequesting()) { // skip global updates while getting channel difference
+				notifyHistorySyncGap(channel->id);
 				MTP_LOG(0, ("Skipping channel web page update because getting the difference."));
 				return;
 			} else {
@@ -1965,6 +2148,8 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		const auto &d = update.c_updateMessagePoll();
 		const auto tlPeer = d.vpeer();
 		const auto peer = tlPeer ? peerFromMTP(*tlPeer) : PeerId();
+		// A named peer does not cover forwarded messages sharing the poll ID.
+		_historyMediaChanges.fire_copy(PeerId());
 		const auto msgId = MsgId(d.vmsg_id().value_or_empty());
 		const auto wasRecentVoters = session().data().pollRecentVoters(
 			d.vpoll_id().v);
@@ -2496,8 +2681,11 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		if (const auto channel = session().data().channelLoaded(d.vchannel_id())) {
 			const auto pts = d.vpts();
 			if (!pts || channel->pts() < pts->v) {
+				notifyHistorySyncGap(channel->id);
 				getChannelDifference(channel);
 			}
+		} else {
+			notifyHistorySyncGap(peerFromChannel(d.vchannel_id().v));
 		}
 	} break;
 
@@ -2579,6 +2767,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 
 	case mtpc_updateChannelAvailableMessages: {
 		const auto &d = update.c_updateChannelAvailableMessages();
+		notifyHistoryChanged(peerFromChannel(d.vchannel_id()));
 		if (const auto channel = session().data().channelLoaded(d.vchannel_id())) {
 			channel->setAvailableMinId(d.vavailable_min_id().v);
 			if (const auto history = session().data().historyLoaded(channel)) {

@@ -6,6 +6,8 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "apiwrap.h"
+#include "api/api_cloud_draft_save.h"
+#include "export/export_automation_disk.h"
 
 #include "api/api_authorizations.h"
 #include "api/api_attached_stickers.h"
@@ -130,6 +132,9 @@ using UpdatedFileReferences = Data::UpdatedFileReferences;
 [[nodiscard]] bool ShouldSkipPlainDraftCloudSave(
 		not_null<Main::Session*> session,
 		not_null<Data::Thread*> thread) {
+	if (!session->api().cloudDraftWritesAllowed()) {
+		return true;
+	}
 	const auto history = thread->owningHistory();
 	const auto topicRootId = thread->topicRootId();
 	const auto monoforumPeerId = thread->monoforumPeerId();
@@ -1948,15 +1953,28 @@ void ApiWrap::joinChannel(not_null<ChannelData*> channel) {
 	}
 }
 
+namespace {
+
+MTPchannels_LeaveChannel LeaveChannelRequest(not_null<ChannelData*> channel) {
+	return MTPchannels_LeaveChannel(channel->inputChannel());
+}
+
+MTPmessages_DeleteChatUser LeaveChatRequest(not_null<ChatData*> chat) {
+	return MTPmessages_DeleteChatUser(
+		MTP_flags(0),
+		chat->inputChat(),
+		chat->session().user()->inputUser());
+}
+
+} // namespace
+
 void ApiWrap::leaveChannel(not_null<ChannelData*> channel) {
 	if (!channel->amIn()) {
 		session().changes().peerUpdated(
 			channel,
 			Data::PeerUpdate::Flag::ChannelAmIn);
 	} else if (!_channelAmInRequests.contains(channel)) {
-		auto requestId = request(MTPchannels_LeaveChannel(
-			channel->inputChannel()
-		)).done([=](const MTPUpdates &result) {
+		auto requestId = request(LeaveChannelRequest(channel)).done([=](const MTPUpdates &result) {
 			_channelAmInRequests.remove(channel);
 			applyUpdates(result);
 		}).fail([=] {
@@ -2188,11 +2206,7 @@ void ApiWrap::clearHistory(not_null<PeerData*> peer, bool revoke) {
 
 void ApiWrap::deleteConversation(not_null<PeerData*> peer, bool revoke) {
 	if (const auto chat = peer->asChat()) {
-		request(MTPmessages_DeleteChatUser(
-			MTP_flags(0),
-			chat->inputChat(),
-			_session->user()->inputUser()
-		)).done([=](const MTPUpdates &result) {
+		request(LeaveChatRequest(chat)).done([=](const MTPUpdates &result) {
 			applyUpdates(result);
 			deleteHistory(peer, false, revoke);
 		}).fail([=] {
@@ -2201,6 +2215,102 @@ void ApiWrap::deleteConversation(not_null<PeerData*> peer, bool revoke) {
 	} else {
 		deleteHistory(peer, false, revoke);
 	}
+}
+
+MTPmessages_DeleteHistory ApiWrap::DeleteHistoryRequest(
+		not_null<PeerData*> peer,
+		bool justClear,
+		bool revoke,
+		int maxId) {
+	using Flag = MTPmessages_DeleteHistory::Flag;
+	const auto flags = (justClear ? Flag::f_just_clear : Flag(0))
+		| (revoke ? Flag::f_revoke : Flag(0));
+	return MTPmessages_DeleteHistory(
+		MTP_flags(flags),
+		peer->input(),
+		MTP_int(maxId),
+		MTPint(),
+		MTPint());
+}
+
+mtpRequestId ApiWrap::deleteConversationStep(
+		not_null<PeerData*> peer,
+		ConversationDeleteStep step,
+		int maxId,
+		Fn<void(ConversationDeleteResult, const MTP::Error *)> callback) {
+	using Result = ConversationDeleteResult;
+	const auto chat = peer->asChat();
+	const auto channel = peer->asChannel();
+	if (peer->isSelf() || (chat && chat->amCreator()) || (channel && channel->amCreator())) {
+		callback(Result::Failed, nullptr);
+		return 0;
+	}
+	const auto shared = std::make_shared<decltype(callback)>(std::move(callback));
+	const auto complete = [=] {
+		_session->data().deleteConversationLocally(peer);
+		(*shared)(Result::Done, nullptr);
+	};
+	const auto fail = [=](const MTP::Error &error) {
+		(*shared)(Result::Failed, &error);
+	};
+	if (channel) {
+		if (channel->haveLeft()) {
+			complete();
+			return 0;
+		}
+		return request(LeaveChannelRequest(channel)).done([=](const MTPUpdates &updates) {
+			channel->ptsSetWaitingForShortPoll(-1);
+			applyUpdates(updates);
+			complete();
+		}).fail([=](const MTP::Error &error) {
+			if (error.type() == u"USER_NOT_PARTICIPANT"_q) {
+				complete();
+			} else {
+				fail(error);
+			}
+		}).handleAllErrors().send();
+	}
+	if (chat && step == ConversationDeleteStep::GroupLeave) {
+		const auto next = [=] { (*shared)(Result::GroupLeft, nullptr); };
+		if (!chat->amIn()) {
+			next();
+			return 0;
+		}
+		return request(LeaveChatRequest(chat)).done([=](const MTPUpdates &updates) {
+			applyUpdates(updates);
+			next();
+		}).fail([=](const MTP::Error &error) {
+			if (error.type() == u"USER_NOT_PARTICIPANT"_q) {
+				next();
+			} else {
+				fail(error);
+			}
+		}).handleAllErrors().send();
+	}
+	const auto refreshHistory = [=] {
+		const auto history = _session->data().history(peer);
+		if (maxId > 0) {
+			history->clearUpTill(MsgId(maxId));
+			if (const auto last = history->lastServerMessage(); last && last->id <= MsgId(maxId)) {
+				history->applyDialogTopMessage(0);
+			}
+		}
+		history->clear(History::ClearType::Unload);
+		history->owner().histories().requestDialogEntry(history);
+		(*shared)(Result::Done, nullptr);
+	};
+	if (!maxId) {
+		refreshHistory();
+		return 0;
+	}
+	return request(DeleteHistoryRequest(peer, false, false, maxId)).done([=](
+			const MTPmessages_AffectedHistory &affected) {
+		if (applyAffectedHistoryPts(peer, affected) > 0) {
+			(*shared)(Result::MoreHistory, nullptr);
+		} else {
+			refreshHistory();
+		}
+	}).fail(fail).handleAllErrors().send();
 }
 
 void ApiWrap::deleteHistory(
@@ -2289,6 +2399,15 @@ void ApiWrap::applyUpdates(
 int ApiWrap::applyAffectedHistory(
 		PeerData *peer,
 		const MTPmessages_AffectedHistory &result) const {
+	if (peer) {
+		updates().notifyHistoryChanged(peer->id);
+	}
+	return applyAffectedHistoryPts(peer, result);
+}
+
+int ApiWrap::applyAffectedHistoryPts(
+		PeerData *peer,
+		const MTPmessages_AffectedHistory &result) const {
 	const auto &data = result.c_messages_affectedHistory();
 	if (const auto channel = peer ? peer->asChannel() : nullptr) {
 		channel->ptsUpdateAndApply(data.vpts().v, data.vpts_count().v);
@@ -2345,6 +2464,32 @@ void ApiWrap::saveCurrentDraftToCloud() {
 	}
 }
 
+bool ApiWrap::cloudDraftWritesAllowed() const {
+	return !Export::AutomationDisk::ReadConfig();
+}
+
+void ApiWrap::cancelCloudDraftSaves() {
+	_draftsSaveTimer.cancel();
+	for (const auto &[weak, id] : base::take(_draftsSaveRequestIds)) {
+		const auto thread = weak.get();
+		Api::CancelCloudDraftSave(id, [=](int id) {
+			request(id).cancel();
+		}, [=] {
+			if (thread) {
+				const auto history = thread->owningHistory();
+				const auto topic = thread->topicRootId();
+				const auto monoforum = thread->monoforumPeerId();
+				if (const auto draft = history->cloudDraft(topic, monoforum);
+					draft && draft->saveRequestId == id) {
+					draft->saveRequestId = 0;
+				}
+				history->finishSavingCloudDraft(topic, monoforum, 0);
+			}
+		});
+	}
+	checkQuitPreventFinished();
+}
+
 mtpRequestId ApiWrap::saveDraftToCloud(
 		not_null<Data::Thread*> thread,
 		const Data::Draft &draft,
@@ -2370,6 +2515,9 @@ mtpRequestId ApiWrap::savePreparedDraftToCloud(
 		bool clearOnFail,
 		Fn<void()> done,
 		Fn<void(const MTP::Error &)> fail) {
+	if (!cloudDraftWritesAllowed()) {
+		return 0;
+	}
 	const auto weak = base::make_weak(thread);
 	const auto history = thread->owningHistory();
 	const auto topicRootId = thread->topicRootId();
@@ -2446,13 +2594,13 @@ mtpRequestId ApiWrap::savePreparedDraftToCloud(
 			: std::nullopt;
 	};
 
-	const auto currentCloudDraft = history->cloudDraft(
-		topicRootId,
-		monoforumPeerId);
-	if (currentCloudDraft) {
-		if (currentCloudDraft->saveRequestId) {
-			request(base::take(currentCloudDraft->saveRequestId)).cancel();
-		}
+	const auto saving = _draftsSaveRequestIds.find(weak);
+	if (saving != _draftsSaveRequestIds.end()) {
+		Api::CancelCloudDraftSave(saving->second, [=](int id) {
+			request(id).cancel();
+		}, [=] {
+			history->finishSavingCloudDraft(topicRootId, monoforumPeerId, 0);
+		});
 	}
 
 	history->startSavingCloudDraft(topicRootId, monoforumPeerId);
@@ -2501,6 +2649,9 @@ mtpRequestId ApiWrap::savePreparedDraftToCloud(
 			const auto &repeatRequest,
 			MTPInputRichMessage currentRichMessage,
 			bool refreshed) -> mtpRequestId {
+		if (!cloudDraftWritesAllowed()) {
+			return 0;
+		}
 		const auto requestId = request(MTPmessages_SaveDraft(
 			MTP_flags(flags),
 			ReplyToForMTP(history, reply),
@@ -2543,12 +2694,21 @@ mtpRequestId ApiWrap::savePreparedDraftToCloud(
 				&& error.type().startsWith(u"FILE_REFERENCE_"_q)
 				&& draft.hasRichMessage()) {
 				refreshFileReference(richDraftOrigin, [=](const auto &) {
+					const auto i = _draftsSaveRequestIds.find(weak);
+					if (i == _draftsSaveRequestIds.end()
+						|| i->second != response.requestId) {
+						return;
+					}
 					if (auto refreshedRichMessage = serializeCurrent()) {
 						const auto newId = repeatRequest(
 							repeatRequest,
 							std::move(*refreshedRichMessage),
 							true);
-						trackRequestId(newId);
+						if (newId) {
+							trackRequestId(newId);
+						} else {
+							failCleanup(error, response);
+						}
 					} else {
 						failCleanup(error, response);
 					}
@@ -2563,6 +2723,12 @@ mtpRequestId ApiWrap::savePreparedDraftToCloud(
 		performRequest,
 		std::move(richMessage),
 		false);
+	if (!requestId) {
+		history->finishSavingCloudDraft(topicRootId, monoforumPeerId, 0);
+		_draftsSaveRequestIds.erase(weak);
+		checkQuitPreventFinished();
+		return 0;
+	}
 	const auto cloudDraft = history->cloudDraft(
 		topicRootId,
 		monoforumPeerId);
@@ -2945,6 +3111,12 @@ void ApiWrap::refreshFileReference(
 		} else {
 			fail();
 		}
+	}, [&](Data::FileOriginRichMessage data) {
+		const auto peer = _session->data().peer(data.id.peer);
+		const auto chat = peer->asChat();
+		request(MTPmessages_GetRichMessage(
+			chat ? MTP_inputPeerChat(chat->inputChat()) : peer->input(),
+			MTP_int(data.id.msg.bare)));
 	}, [&](Data::FileOriginCloudDraft data) {
 		const auto peer = _session->data().peer(data.peerId);
 		if (data.topicRootId) {
@@ -4500,7 +4672,7 @@ void ApiWrap::sendRichMessage(
 	sendAction(action);
 
 	if (_session->ephemeralMessages().sendRich(item, richMessage, action)) {
-		if (action.clearDraft) {
+		if (action.clearDraft && cloudDraftWritesAllowed()) {
 			action.history->clearCloudDraft(
 				action.replyTo.topicRootId,
 				action.replyTo.monoforumPeerId);
@@ -4517,7 +4689,7 @@ void ApiWrap::sendRichMessage(
 	const auto history = item->history();
 	const auto peer = history->peer;
 
-	const auto clearCloudDraft = action.clearDraft;
+	const auto clearCloudDraft = action.clearDraft && cloudDraftWritesAllowed();
 	const auto draftTopicRootId = action.replyTo.topicRootId;
 	const auto draftMonoforumPeerId = action.replyTo.monoforumPeerId;
 	const auto randomId = base::RandomValue<uint64>();
@@ -4696,7 +4868,7 @@ void ApiWrap::sendMessage(
 	action.generateLocal = true;
 	sendAction(action);
 
-	const auto clearCloudDraft = action.clearDraft;
+	const auto clearCloudDraft = action.clearDraft && cloudDraftWritesAllowed();
 	const auto draftTopicRootId = action.replyTo.topicRootId;
 	const auto draftMonoforumPeerId = action.replyTo.monoforumPeerId;
 	const auto replyTo = action.replyTo.messageId
@@ -5064,7 +5236,11 @@ void ApiWrap::sendInlineResult(
 
 	using SendFlag = MTPmessages_SendInlineBotResult::Flag;
 	auto flags = NewMessageFlags(peer);
-	auto sendFlags = SendFlag::f_clear_draft | SendFlag();
+	const auto clearCloudDraft = cloudDraftWritesAllowed();
+	auto sendFlags = MTPmessages_SendInlineBotResult::Flags(0);
+	if (clearCloudDraft) {
+		sendFlags |= SendFlag::f_clear_draft;
+	}
 	if (action.replyTo) {
 		flags |= MessageFlag::HasReplyInfo;
 		sendFlags |= SendFlag::f_reply_to;
@@ -5113,8 +5289,10 @@ void ApiWrap::sendInlineResult(
 		.postAuthor = NewMessagePostAuthor(action),
 	});
 
-	history->clearCloudDraft(topicRootId, monoforumPeerId);
-	history->startSavingCloudDraft(topicRootId, monoforumPeerId);
+	if (clearCloudDraft) {
+		history->clearCloudDraft(topicRootId, monoforumPeerId);
+		history->startSavingCloudDraft(topicRootId, monoforumPeerId);
+	}
 
 	auto &histories = history->owner().histories();
 	histories.sendPreparedMessage(
@@ -5133,19 +5311,23 @@ void ApiWrap::sendInlineResult(
 			Data::ShortcutIdToMTP(_session, action.options.shortcutId),
 			MTP_long(starsPaid)
 		), [=](const MTPUpdates &result, const MTP::Response &response) {
-		history->finishSavingCloudDraft(
-			topicRootId,
-			monoforumPeerId,
-			Api::UnixtimeFromMsgId(response.outerMsgId));
+		if (clearCloudDraft) {
+			history->finishSavingCloudDraft(
+				topicRootId,
+				monoforumPeerId,
+				Api::UnixtimeFromMsgId(response.outerMsgId));
+		}
 		if (done) {
 			done(true);
 		}
 	}, [=](const MTP::Error &error, const MTP::Response &response) {
 		sendMessageFail(error, peer, randomId, newId);
-		history->finishSavingCloudDraft(
-			topicRootId,
-			monoforumPeerId,
-			Api::UnixtimeFromMsgId(response.outerMsgId));
+		if (clearCloudDraft) {
+			history->finishSavingCloudDraft(
+				topicRootId,
+				monoforumPeerId,
+				Api::UnixtimeFromMsgId(response.outerMsgId));
+		}
 		if (done) {
 			done(false);
 		}

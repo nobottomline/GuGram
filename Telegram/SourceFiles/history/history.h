@@ -380,6 +380,7 @@ public:
 		MsgId topicRootId,
 		PeerId monoforumPeerId,
 		TimeId date) const;
+	[[nodiscard]] bool savingCloudDraft(MsgId topicRootId, PeerId monoforumPeerId) const;
 	void startSavingCloudDraft(MsgId topicRootId, PeerId monoforumPeerId);
 	void finishSavingCloudDraft(
 		MsgId topicRootId,

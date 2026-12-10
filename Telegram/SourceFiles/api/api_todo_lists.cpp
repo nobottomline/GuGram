@@ -51,10 +51,12 @@ void TodoLists::create(
 	if (action.replyTo) {
 		sendFlags |= MTPmessages_SendMedia::Flag::f_reply_to;
 	}
-	const auto clearCloudDraft = action.clearDraft;
+	if (action.clearDraft) {
+		history->clearLocalDraft(topicRootId, monoforumPeerId);
+	}
+	const auto clearCloudDraft = action.clearDraft && _session->api().cloudDraftWritesAllowed();
 	if (clearCloudDraft) {
 		sendFlags |= MTPmessages_SendMedia::Flag::f_clear_draft;
-		history->clearLocalDraft(topicRootId, monoforumPeerId);
 		history->clearCloudDraft(topicRootId, monoforumPeerId);
 		history->startSavingCloudDraft(topicRootId, monoforumPeerId);
 	}

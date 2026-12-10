@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "apiwrap.h"
 #include "export/export_video_manager.h"
+#include "export/export_automation.h"
 #include "api/api_peer_colors.h"
 #include "api/api_updates.h"
 #include "api/api_user_privacy.h"
@@ -182,6 +183,7 @@ Session::Session(
 , _fastButtonsBots(std::make_unique<Support::FastButtonsBots>(this))
 , _saveSettingsTimer([=] { saveSettings(); }) {
 	Expects(_settings != nullptr);
+	_automation = std::make_unique<Export::Automation>(this, videoExports());
 
 	_api->requestTermsUpdate();
 	_api->requestFullPeer(_user);
@@ -268,7 +270,6 @@ Session::Session(
 	_api->requestNotifySettings(MTP_inputNotifyBroadcasts());
 
 	Core::App().downloadManager().trackSession(this);
-	crl::on_main(this, [=] { (void)videoExports(); });
 
 	appConfig().value(
 	) | rpl::on_next([=] {
@@ -312,6 +313,7 @@ QByteArray Session::validTmpPassword() const {
 
 // Can be called only right before ~Session.
 void Session::finishLogout() {
+	_automation = nullptr;
 	_videoExports = nullptr;
 	unlockTerms();
 	data().clear();
@@ -319,6 +321,7 @@ void Session::finishLogout() {
 }
 
 Session::~Session() {
+	_automation = nullptr;
 	_videoExports = nullptr;
 	unlockTerms();
 	data().clear();

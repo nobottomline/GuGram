@@ -8,8 +8,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_pts_waiter.h"
 
 #include "api/api_updates.h"
+#include "data/data_channel.h"
 
 PtsWaiter::PtsWaiter(not_null<Api::Updates*> owner) : _owner(owner) {
+}
+
+void PtsWaiter::finishDifference(ChannelData *channel) {
+	setWaitingForSkipped(channel, -1);
+	setRequesting(false);
 }
 
 uint64 PtsWaiter::ptsKey(PtsSkippedQueue queue, int32 pts) {
@@ -21,6 +27,7 @@ uint64 PtsWaiter::ptsKey(PtsSkippedQueue queue, int32 pts) {
 
 void PtsWaiter::setWaitingForSkipped(ChannelData *channel, crl::time ms) {
 	if (ms >= 0) {
+		_owner->notifyHistorySyncGap(channel ? channel->id : PeerId());
 		_owner->ptsWaiterStartTimerFor(channel, ms);
 		_waitingForSkipped = true;
 	} else {

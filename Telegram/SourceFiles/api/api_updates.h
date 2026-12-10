@@ -43,6 +43,17 @@ public:
 	void checkForSentToScheduled(const MTPUpdates &updates);
 
 	[[nodiscard]] int32 pts() const;
+	[[nodiscard]] int32 seq() const;
+	void notifyHistoryChanged(PeerId peer);
+	[[nodiscard]] rpl::producer<PeerId> historyChanges() const;
+	void notifyWebPageChanged();
+	[[nodiscard]] rpl::producer<PeerId> historyMediaChanges() const;
+	[[nodiscard]] bool channelHistoryInaccessible(PeerId peer) const;
+	void notifyHistorySyncGap(PeerId peer);
+	[[nodiscard]] rpl::producer<PeerId> historySyncGaps() const;
+	[[nodiscard]] bool historyUpdatesReady() const {
+		return !requestingDifference() && !_ptsWaiter.waitingForSkipped() && _bySeqUpdates.empty();
+	}
 
 	void updateOnline(crl::time lastNonIdleTime = 0);
 	[[nodiscard]] bool isIdle() const;
@@ -62,6 +73,7 @@ public:
 	void ptsWaiterStartTimerFor(ChannelData *channel, crl::time ms);
 
 	void getDifference();
+	void synchronizeChannelHistory(not_null<ChannelData*> channel);
 	void requestChannelRangeDifference(not_null<History*> history);
 
 	void addActiveChat(rpl::producer<PeerData*> chat);
@@ -117,6 +129,7 @@ private:
 		const MTPVector<MTPMessage> &msgs,
 		const MTPVector<MTPUpdate> &other);
 	void stateDone(const MTPupdates_State &state);
+	void requestStateAfterGap();
 	void setState(int32 pts, int32 date, int32 qts, int32 seq);
 	void channelDifferenceDone(
 		not_null<ChannelData*> channel,
@@ -136,6 +149,7 @@ private:
 	void feedMessageIds(const MTPVector<MTPUpdate> &updates);
 	// Doesn't call sendHistoryChangeNotifications itself.
 	void feedUpdate(const MTPUpdate &update);
+	void notifyMessageHistoryChanged(const MTPMessage &message);
 
 	void applyConvertToScheduledOnSend(
 		const MTPVector<MTPUpdate> &other,
@@ -178,6 +192,7 @@ private:
 	base::Timer _onlineTimer;
 
 	PtsWaiter _ptsWaiter;
+	bool _recoveringState = false;
 
 	base::flat_map<not_null<ChannelData*>, crl::time> _whenGetDiffByPts;
 	base::flat_map<not_null<ChannelData*>, crl::time> _whenGetDiffAfterFail;
@@ -217,9 +232,15 @@ private:
 	bool _lastWasOnline = false;
 	rpl::variable<bool> _isIdle = false;
 
+	base::flat_set<PeerId> _inaccessibleChannelHistories;
+	rpl::event_stream<PeerId> _historyChanges;
+	rpl::event_stream<PeerId> _historyMediaChanges;
+	rpl::event_stream<PeerId> _historySyncGaps;
 	rpl::lifetime _lifetime;
 
 };
+
+[[nodiscard]] bool IsHistoryAccessError(const MTP::Error &error);
 
 [[nodiscard]] bool IsWithdrawalNotification(
 	const MTPDupdateServiceNotification &);
