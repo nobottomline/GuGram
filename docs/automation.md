@@ -179,7 +179,29 @@ GuGram does not connect to cloud storage.
 An exported job has a complete scan, no unavailable videos and a complete
 SHA-256 receipt for each occurrence. GuGram limits manifests to 64 MiB on
 both read and write. Exceeding the limit puts the job in attention with the
-reason shown in the queue. Only a verified verdict for the same
+reason shown in the queue.
+
+A completed export records optional `scan_stats` in its manifest, even if
+the history contains no videos. `history_pages` counts accepted history
+pages, including each source's final empty page. `sources` lists the current
+chat first and a migrated basic group second, if present. Each source has
+`history_pages`, `messages_scanned`, and one class per message:
+`empty`, `service`, `no_media`, `document_video_attribute`,
+`document_video_mime`, `document_other`, `photo`, `webpage`,
+`paid_media`, `poll`, `unsupported` or `other`. The document classes
+inspect both the primary document and its alternatives. A video attribute
+takes precedence over a declared `video/*` MIME type. The overlapping
+`rich_message`, `webpage_with_embed`, `webpage_video_preview_without_document`
+and `message_noforwards` counters describe additional properties.
+A video preview without a document is a web page of type video with a
+preview photo but no direct document. `requires_bypass` and
+`bypass_enabled` record the source's forwarding restriction and the client
+setting when its first page arrived. The counts describe the top-level
+history response and do not change video classification. The statistics
+contain no IDs, names, message text or filenames. The final rescan does not
+rewrite the export manifest, and coverage does not depend on these fields.
+
+Only a verified verdict for the same
 run, covering every manifest key and hash, can complete a job. A missing,
 pending or stale verdict never authorizes deletion. A deletion job rescans
 the full history, including the basic group history that predates a
@@ -230,12 +252,15 @@ tracks new, edited and deleted messages for that chat, including the
 original basic group when scanning a migrated supergroup. Poll results,
 paid-media updates and web preview updates can invalidate a scan without
 changing the message ID. Polls and web previews can be shared across chats.
-Poll updates, open-poll answer additions or removals, server web page updates
-and local preview changes invalidate every active final rescan for that
-account, even when the update identifies its chat. Open-poll answer service
-messages invalidate scans on receipt, before Telegram's update-sequence
-checks can defer or skip them while the source chat is catching up. Other
-media updates do the same when they do not identify their chat. Advances in
+Poll updates, server web page updates and local preview changes invalidate
+only final rescans that contain the updated poll or page ID. GuGram tracks
+IDs from nested attachments as well as direct attachments. It holds updates
+that arrive during a scan until it knows whether the ID occurs in the
+history. After the scan, it checks each shared-media update against those IDs.
+Open-poll answer service messages have no poll ID. They still invalidate all
+active final rescans on receipt, before Telegram's update-sequence checks
+can defer or skip them while the source chat catches up. Other media updates
+still invalidate all rescans if they do not identify their chat. Advances in
 common `pts` from unrelated activity do not invalidate a scan that has caught up.
 
 An incomplete or lossy sync invalidates every active final rescan of the

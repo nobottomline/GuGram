@@ -10,6 +10,8 @@ class Session;
 class PeerData;
 
 namespace Export {
+class ScanMediaWatch;
+
 namespace AutomationData {
 class ChannelScanVersion;
 } // namespace AutomationData
@@ -31,7 +33,7 @@ public:
 	[[nodiscard]] AutomationStart startAutomation(
 		not_null<PeerData*> peer,
 		const QString &folder,
-		bool rescan,
+		std::shared_ptr<ScanMediaWatch> mediaWatch,
 		bool partialHistory);
 	[[nodiscard]] bool automationFoundStoryAttachment(const QString &folder) const;
 	[[nodiscard]] bool manualExportOwns(const QString &folder) const;

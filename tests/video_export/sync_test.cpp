@@ -3,6 +3,7 @@
 #include "api/api_cloud_draft_save.h"
 #include "api/api_poll_answer_updates.h"
 #include "data/data_pts_waiter.cpp"
+#include "export/export_video_scan.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -79,6 +80,39 @@ void TestPollAnswerChangeDuringSourceDifference() {
 	}
 }
 
+void TestSharedMediaChanges() {
+	using Kind = Api::SharedHistoryMedia::Kind;
+	for (const auto kind : { Kind::WebPage, Kind::Poll }) {
+		const auto other = (kind == Kind::WebPage) ? Kind::Poll : Kind::WebPage;
+		auto target = Export::ScanMediaWatch();
+		auto anotherChat = Export::ScanMediaWatch();
+		target.observe({ kind, 42 });
+		anotherChat.observe({ kind, 77 });
+		target.update({ kind, 77 });
+		target.update({ other, 42 });
+		Check(!target.changed(), "unrelated IDs and a different media kind do not invalidate");
+
+		target.finish();
+		anotherChat.finish();
+		target.update({ kind, 42 });
+		anotherChat.update({ kind, 42 });
+		Check(target.changed() && !anotherChat.changed(),
+			"a matching update after the scan invalidates only the affected chat");
+
+		auto pending = Export::ScanMediaWatch();
+		pending.update({ kind, 42 });
+		pending.observe({ kind, 77 });
+		Check(!pending.changed(), "do not invalidate until the changed media is found");
+		pending.observe({ kind, 42 });
+		Check(pending.changed(), "a matching update before the history page is not lost");
+
+		auto scanning = Export::ScanMediaWatch();
+		scanning.observe({ kind, 42 });
+		scanning.update({ kind, 42 });
+		Check(scanning.changed(), "a matching update during the scan invalidates it");
+	}
+}
+
 void TestIncompleteChannelDifference() {
 	for (const auto type : { mtpc_updates_channelDifferenceEmpty,
 			mtpc_updates_channelDifferenceTooLong, mtpc_updates_channelDifference }) {
@@ -136,6 +170,7 @@ int main() {
 	auto channel = ChannelData();
 	TestFinalDifference(&channel);
 	TestPollAnswerChangeDuringSourceDifference();
+	TestSharedMediaChanges();
 	TestIncompleteChannelDifference();
 	TestSupersededSave();
 }

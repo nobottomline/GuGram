@@ -14,6 +14,67 @@ namespace {
 
 constexpr auto kPrivateFile = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
 
+constexpr struct {
+	const char *key;
+	qint64 ScanSourceStats::*counter;
+} kScanCounters[] = {
+	{ "history_pages", &ScanSourceStats::historyPages },
+	{ "messages_scanned", &ScanSourceStats::messagesScanned },
+	{ "empty", &ScanSourceStats::empty },
+	{ "service", &ScanSourceStats::service },
+	{ "no_media", &ScanSourceStats::noMedia },
+	{ "document_video_attribute", &ScanSourceStats::documentVideoAttribute },
+	{ "document_video_mime", &ScanSourceStats::documentVideoMime },
+	{ "document_other", &ScanSourceStats::documentOther },
+	{ "photo", &ScanSourceStats::photo },
+	{ "webpage", &ScanSourceStats::webpage },
+	{ "paid_media", &ScanSourceStats::paidMedia },
+	{ "poll", &ScanSourceStats::poll },
+	{ "unsupported", &ScanSourceStats::unsupported },
+	{ "other", &ScanSourceStats::other },
+	{ "rich_message", &ScanSourceStats::richMessage },
+	{ "webpage_with_embed", &ScanSourceStats::webpageWithEmbed },
+	{ "webpage_video_preview_without_document", &ScanSourceStats::webpageVideoPreviewWithoutDocument },
+	{ "message_noforwards", &ScanSourceStats::messageNoForwards },
+};
+
+QList<ScanSourceStats> ReadScanStats(const QJsonObject &object) {
+	auto result = QList<ScanSourceStats>();
+	for (const auto value : object.value(QStringLiteral("sources")).toArray()) {
+		if (!value.isObject()) {
+			continue;
+		}
+		const auto source = value.toObject();
+		auto stats = ScanSourceStats();
+		for (const auto &[key, counter] : kScanCounters) {
+			stats.*counter = std::max(0, source.value(QLatin1String(key)).toInt());
+		}
+		stats.requiresBypass = source.value(QStringLiteral("requires_bypass")).toBool();
+		stats.bypassEnabled = source.value(QStringLiteral("bypass_enabled")).toBool();
+		result.push_back(stats);
+	}
+	return result;
+}
+
+QJsonObject WriteScanStats(const QList<ScanSourceStats> &sources) {
+	auto pages = qint64(0);
+	auto array = QJsonArray();
+	for (const auto &stats : sources) {
+		auto source = QJsonObject();
+		for (const auto &[key, counter] : kScanCounters) {
+			source.insert(QLatin1String(key), stats.*counter);
+		}
+		source.insert(QStringLiteral("requires_bypass"), stats.requiresBypass);
+		source.insert(QStringLiteral("bypass_enabled"), stats.bypassEnabled);
+		array.append(source);
+		pages += stats.historyPages;
+	}
+	return {
+		{ QStringLiteral("history_pages"), pages },
+		{ QStringLiteral("sources"), array },
+	};
+}
+
 QString ManifestPath(const QString &folder) {
 	return QDir(folder).filePath(QStringLiteral("video-export.json"));
 }
@@ -152,6 +213,7 @@ QString Read(const QString &folder, Manifest &manifest) {
 	manifest.scanComplete = root.value(QStringLiteral("scan_complete")) == QJsonValue(true);
 	manifest.unavailable = root.value(QStringLiteral("unavailable_media")).toInt(-1);
 	manifest.telegramDownloadsOnly = root.value(QStringLiteral("telegram_downloads_only")) == QJsonValue(true);
+	manifest.scanStats = ReadScanStats(root.value(QStringLiteral("scan_stats")).toObject());
 	if (manifest.privateFiles && !manifest.telegramDownloadsOnly) {
 		for (auto &entry : manifest.entries) {
 			entry.sha256.clear();
@@ -186,6 +248,9 @@ QString Write(const QString &folder, const Manifest &manifest) {
 	};
 	if (manifest.telegramDownloadsOnly) {
 		root.insert(QStringLiteral("telegram_downloads_only"), true);
+	}
+	if (!manifest.scanStats.isEmpty()) {
+		root.insert(QStringLiteral("scan_stats"), WriteScanStats(manifest.scanStats));
 	}
 	auto file = QSaveFile(ManifestPath(folder));
 	if (QFileInfo(file.fileName()).isSymLink()) {

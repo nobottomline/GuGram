@@ -33,6 +33,72 @@ QByteArray Get(const QString &path) {
 	return file.readAll();
 }
 
+void TestScanStats(const QString &folder, Manifest manifest) {
+	manifest.scanStats = {
+		{
+			.historyPages = 3,
+			.messagesScanned = 75,
+			.empty = 1,
+			.service = 2,
+			.noMedia = 3,
+			.documentVideoAttribute = 4,
+			.documentVideoMime = 5,
+			.documentOther = 6,
+			.photo = 7,
+			.webpage = 8,
+			.paidMedia = 9,
+			.poll = 10,
+			.unsupported = 11,
+			.other = 9,
+			.richMessage = 12,
+			.webpageWithEmbed = 7,
+			.webpageVideoPreviewWithoutDocument = 6,
+			.messageNoForwards = 14,
+			.requiresBypass = true,
+		},
+		{ .historyPages = 1, .bypassEnabled = true },
+	};
+	Require(Write(folder, manifest).isEmpty(), "write scan statistics");
+	const auto readStats = [&] {
+		const auto bytes = Get(QDir(folder).filePath("video-export.json"));
+		return QJsonDocument::fromJson(bytes).object().value("scan_stats").toObject();
+	};
+	const auto stats = readStats();
+	const auto sources = stats.value("sources").toArray();
+	Require(stats.size() == 2 && stats.value("history_pages").toInt() == 4
+		&& sources.size() == 2, "report total and per-source stats in scan order");
+	const auto first = sources[0].toObject();
+	const auto second = sources[1].toObject();
+	Require(first == QJsonObject{
+		{ "history_pages", 3 },
+		{ "messages_scanned", 75 },
+		{ "empty", 1 },
+		{ "service", 2 },
+		{ "no_media", 3 },
+		{ "document_video_attribute", 4 },
+		{ "document_video_mime", 5 },
+		{ "document_other", 6 },
+		{ "photo", 7 },
+		{ "webpage", 8 },
+		{ "paid_media", 9 },
+		{ "poll", 10 },
+		{ "unsupported", 11 },
+		{ "other", 9 },
+		{ "rich_message", 12 },
+		{ "webpage_with_embed", 7 },
+		{ "webpage_video_preview_without_document", 6 },
+		{ "message_noforwards", 14 },
+		{ "requires_bypass", true },
+		{ "bypass_enabled", false },
+	}, "stats contain only aggregate counters and flags");
+	Require(second.value("history_pages").toInt() == 1
+		&& second.value("messages_scanned").toInt(-1) == 0
+		&& second.value("bypass_enabled").toBool(), "count the final empty history page");
+	auto restored = Manifest{ manifest.account, manifest.peer, manifest.title, manifest.state };
+	Require(Read(folder, restored).isEmpty() && Write(folder, restored).isEmpty()
+		&& readStats() == stats, "scan statistics roundtrip without changing coverage fields");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -82,6 +148,7 @@ int main(int argc, char **argv) {
 	Require(!QFile::exists(partial) && Complete(folder, entry), "atomic publication and receipt");
 	auto read = Manifest{ "account", "123" };
 	Require(Read(folder, read).isEmpty(), "resume manifest");
+	Require(read.scanStats.isEmpty(), "old manifests may omit scan stats");
 	Require(read.entries[Key(entry)].document == entry.document, "64-bit document identity roundtrip");
 	Require(Complete(folder, read.entries[Key(entry)]), "recover crash after publish before UI update");
 	auto otherAccount = Manifest{ "other", "123" };
@@ -156,5 +223,8 @@ int main(int argc, char **argv) {
 	manifest.title = QString(kManifestMaxBytes, 'a');
 	Require(Write(folder, manifest) == ManifestTooLargeError(), "reject oversize write");
 	Require(Get(manifestPath) == "prior manifest", "oversize write preserves the prior manifest");
+	manifest.title = "Chat";
+	manifest.entries.clear();
+	TestScanStats(folder, manifest);
 	QTextStream(stdout) << "Video export file integrity, crash recovery, duplicates, cancellation and collision checks passed.\n";
 }

@@ -5512,7 +5512,7 @@ bool Session::hasPendingWebPageGamePollTodoListNotification() const {
 }
 
 void Session::notifyWebPageUpdateDelayed(not_null<WebPageData*> page) {
-	_session->updates().notifyWebPageChanged();
+	_session->updates().notifyWebPageChanged(page->id);
 	const auto invoke = !hasPendingWebPageGamePollTodoListNotification();
 	_webpagesUpdated.insert(page);
 	if (invoke) {

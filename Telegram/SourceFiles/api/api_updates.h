@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "api/api_shared_history_media.h"
 #include "data/data_pts_waiter.h"
 #include "base/timer.h"
 
@@ -46,8 +47,9 @@ public:
 	[[nodiscard]] int32 seq() const;
 	void notifyHistoryChanged(PeerId peer);
 	[[nodiscard]] rpl::producer<PeerId> historyChanges() const;
-	void notifyWebPageChanged();
+	void notifyWebPageChanged(std::uint64_t id);
 	[[nodiscard]] rpl::producer<PeerId> historyMediaChanges() const;
+	[[nodiscard]] rpl::producer<SharedHistoryMedia> sharedHistoryMediaChanges() const;
 	[[nodiscard]] bool channelHistoryInaccessible(PeerId peer) const;
 	void notifyHistorySyncGap(PeerId peer);
 	[[nodiscard]] rpl::producer<PeerId> historySyncGaps() const;
@@ -235,6 +237,7 @@ private:
 	base::flat_set<PeerId> _inaccessibleChannelHistories;
 	rpl::event_stream<PeerId> _historyChanges;
 	rpl::event_stream<PeerId> _historyMediaChanges;
+	rpl::event_stream<SharedHistoryMedia> _sharedHistoryMediaChanges;
 	rpl::event_stream<PeerId> _historySyncGaps;
 	rpl::lifetime _lifetime;
 

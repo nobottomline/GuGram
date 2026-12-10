@@ -10,6 +10,7 @@
 #include "data/data_user.h"
 #include "export/export_automation_disk.h"
 #include "export/export_video_manager.h"
+#include "export/export_video_scan.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "iv/editor/iv_editor_session.h"
@@ -93,6 +94,7 @@ struct ExportRun {
 	ChannelScanVersion channelVersion;
 	bool watchingHistory = false;
 	bool historyChanged = false;
+	std::shared_ptr<ScanMediaWatch> mediaWatch;
 	bool pendingPartial = false;
 	bool deleted = false;
 	bool deleteFailed = false;
@@ -124,6 +126,17 @@ struct ExportRun {
 
 	bool savingState() const {
 		return pendingAttention || pendingLeave;
+	}
+
+	void watchHistory() {
+		if (!watchingHistory) {
+			watchingHistory = true;
+			mediaWatch = std::make_shared<ScanMediaWatch>();
+		}
+	}
+
+	[[nodiscard]] bool rescanChanged() const {
+		return historyChanged || (mediaWatch && mediaWatch->changed());
 	}
 
 	void interruptDeletion() {
@@ -844,6 +857,14 @@ void Automation::Impl::activate(
 		_session->updates().historyMediaChanges(
 		) | rpl::on_next([=](PeerId id) {
 			historyChanged(id, !id);
+		}, _historyLifetime);
+		_session->updates().sharedHistoryMediaChanges(
+		) | rpl::on_next([=](Api::SharedHistoryMedia media) {
+			for (const auto &run : std::as_const(_runs)) {
+				if (run.mediaWatch) {
+					run.mediaWatch->update(media);
+				}
+			}
 		}, _historyLifetime);
 		_session->updates().historySyncGaps(
 		) | rpl::on_next([=](PeerId id) {
@@ -1801,7 +1822,7 @@ bool Automation::Impl::commandsReady(PeerId id, ExportRun &run) const {
 
 bool Automation::Impl::matchesRescan(not_null<PeerData*> peer, const ExportRun &run) const {
 	const auto channel = peer->asChannel();
-	return !run.accessLost && !run.historyChanged && historyReady(peer)
+	return !run.accessLost && !run.rescanChanged() && historyReady(peer)
 		&& (!channel || run.channelVersion.matches(channel->pts()));
 }
 
@@ -1834,6 +1855,7 @@ void Automation::Impl::restartExport(Job job, ExportRun &run, bool unstable) {
 	}
 	run.watchingHistory = false;
 	run.historyChanged = false;
+	run.mediaWatch.reset();
 	run.started = false;
 	run.rightsRefreshed = false;
 	run.rescanMaxId.reset();
@@ -1897,7 +1919,7 @@ bool Automation::Impl::processJob(
 	}
 	const auto id = ParsePeer(job.target.peer);
 	if (job.state == State::Rescanning || job.state == State::Deleting) {
-		run.watchingHistory = true;
+		run.watchHistory();
 	}
 	if (run.pendingPartial) {
 		const auto disk = store();
@@ -1981,7 +2003,7 @@ bool Automation::Impl::processJob(
 			synchronizeHistory(peer, run);
 			return false;
 		}
-		run.watchingHistory = true;
+		run.watchHistory();
 		transition(job, State::Rescanning);
 		return true;
 	}
@@ -1990,7 +2012,7 @@ bool Automation::Impl::processJob(
 		synchronizeHistory(peer, run);
 		return false;
 	}
-	if (run.watchingHistory && run.historyChanged) {
+	if (run.watchingHistory && run.rescanChanged()) {
 		synchronizeHistory(peer, run);
 		restartExport(job, run, true);
 		return true;
@@ -2054,7 +2076,10 @@ bool Automation::Impl::processJob(
 	}
 	if (!run.started) {
 		const auto start = _manager.startAutomation(
-			peer, run.folder, job.state == State::Rescanning, job.partialHistory);
+			peer,
+			run.folder,
+			(job.state == State::Rescanning) ? run.mediaWatch : nullptr,
+			job.partialHistory);
 		if (start == AutomationStart::ManualConflict) {
 			transition(job, State::Attention, u"Папка занята ручным экспортом"_q);
 			return true;
@@ -2142,6 +2167,7 @@ void Automation::Impl::transition(Job job, State next, QString detail) {
 		}
 		run.pendingAttention = job;
 		run.interruptDeletion();
+		run.mediaWatch.reset();
 		if (const auto id = ParsePeer(job.target.peer)) {
 			_manager.setAutomationAttention(_session->data().peer(id), run.folder, job.detail);
 		}

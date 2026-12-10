@@ -5,6 +5,7 @@
 #include <QtCore/QString>
 #include <QtCore/QJsonObject>
 #include <QtCore/QMap>
+#include <QtCore/QList>
 #include <atomic>
 
 namespace Export::VideoFiles {
@@ -22,6 +23,29 @@ struct Entry {
 	QString sha256;
 };
 
+struct ScanSourceStats {
+	qint64 historyPages = 0;
+	qint64 messagesScanned = 0;
+	qint64 empty = 0;
+	qint64 service = 0;
+	qint64 noMedia = 0;
+	qint64 documentVideoAttribute = 0;
+	qint64 documentVideoMime = 0;
+	qint64 documentOther = 0;
+	qint64 photo = 0;
+	qint64 webpage = 0;
+	qint64 paidMedia = 0;
+	qint64 poll = 0;
+	qint64 unsupported = 0;
+	qint64 other = 0;
+	qint64 richMessage = 0;
+	qint64 webpageWithEmbed = 0;
+	qint64 webpageVideoPreviewWithoutDocument = 0;
+	qint64 messageNoForwards = 0;
+	bool requiresBypass = false;
+	bool bypassEnabled = false;
+};
+
 struct Manifest {
 	QString account;
 	QString peer;
@@ -32,6 +56,7 @@ struct Manifest {
 	QMap<QString, Entry> entries;
 	bool privateFiles = false;
 	bool telegramDownloadsOnly = false;
+	QList<ScanSourceStats> scanStats;
 };
 
 QString Key(const Entry &entry);

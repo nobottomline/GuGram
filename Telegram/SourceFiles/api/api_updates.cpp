@@ -54,6 +54,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_forum_topic.h"
 #include "data/data_send_action.h"
 #include "data/data_stories.h"
+#include "data/data_web_page.h"
 #include "data/data_message_reactions.h"
 #include "inline_bots/bot_attach_web_view.h"
 #include "chat_helpers/emoji_interactions.h"
@@ -1339,13 +1340,16 @@ rpl::producer<PeerId> Updates::historyChanges() const {
 	return _historyChanges.events();
 }
 
-void Updates::notifyWebPageChanged() {
-	// The preview is shared by messages across the account.
-	_historyMediaChanges.fire_copy(PeerId());
+void Updates::notifyWebPageChanged(std::uint64_t id) {
+	_sharedHistoryMediaChanges.fire({ SharedHistoryMedia::Kind::WebPage, id });
 }
 
 rpl::producer<PeerId> Updates::historyMediaChanges() const {
 	return _historyMediaChanges.events();
+}
+
+rpl::producer<SharedHistoryMedia> Updates::sharedHistoryMediaChanges() const {
+	return _sharedHistoryMediaChanges.events();
 }
 
 void Updates::notifyHistorySyncGap(PeerId peer) {
@@ -2115,8 +2119,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		const auto &d = update.c_updateWebPage();
 
 		// Update web page anyway.
-		notifyWebPageChanged();
-		session().data().processWebpage(d.vwebpage());
+		notifyWebPageChanged(session().data().processWebpage(d.vwebpage())->id);
 		session().data().sendWebPageGamePollTodoListNotifications();
 
 		updateAndApply(d.vpts().v, d.vpts_count().v, update);
@@ -2126,8 +2129,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		const auto &d = update.c_updateChannelWebPage();
 
 		// Update web page anyway.
-		notifyWebPageChanged();
-		session().data().processWebpage(d.vwebpage());
+		notifyWebPageChanged(session().data().processWebpage(d.vwebpage())->id);
 		session().data().sendWebPageGamePollTodoListNotifications();
 
 		auto channel = session().data().channelLoaded(d.vchannel_id());
@@ -2148,8 +2150,10 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		const auto &d = update.c_updateMessagePoll();
 		const auto tlPeer = d.vpeer();
 		const auto peer = tlPeer ? peerFromMTP(*tlPeer) : PeerId();
-		// A named peer does not cover forwarded messages sharing the poll ID.
-		_historyMediaChanges.fire_copy(PeerId());
+		_sharedHistoryMediaChanges.fire({
+			SharedHistoryMedia::Kind::Poll,
+			d.vpoll_id().v,
+		});
 		const auto msgId = MsgId(d.vmsg_id().value_or_empty());
 		const auto wasRecentVoters = session().data().pollRecentVoters(
 			d.vpoll_id().v);

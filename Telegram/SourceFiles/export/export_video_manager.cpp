@@ -6,6 +6,7 @@
 #include "export/export_video_extended_media.h"
 #include "export/export_video_files.h"
 #include "export/export_video_rich.h"
+#include "export/export_video_scan.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
 #include "data/data_session.h"
@@ -13,6 +14,7 @@
 #include "data/data_chat.h"
 #include "data/data_channel.h"
 #include "data/data_user.h"
+#include "data/data_web_page.h"
 #include "history/history.h"
 #include "data/data_document.h"
 #include "data/data_file_origin.h"
@@ -110,6 +112,69 @@ VideoRich::Document DescribeDocument(const MTPDocument &document, bool automatio
 	});
 }
 
+void CountDocumentMedia(
+		VideoFiles::ScanSourceStats &stats,
+		const MTPDmessageMediaDocument &media) {
+	auto attribute = false;
+	auto mime = false;
+	const auto inspect = [&](const MTPDocument &value) {
+		if (value.type() == mtpc_document) {
+			const auto &document = value.c_document();
+			attribute |= ranges::any_of(document.vattributes().v, [](const auto &entry) {
+				return entry.type() == mtpc_documentAttributeVideo;
+			});
+			mime |= qs(document.vmime_type()).trimmed().startsWith(u"video/", Qt::CaseInsensitive);
+		}
+	};
+	if (const auto document = media.vdocument()) {
+		inspect(*document);
+	}
+	if (const auto alternatives = media.valt_documents()) {
+		for (const auto &document : alternatives->v) {
+			inspect(document);
+		}
+	}
+	++(attribute ? stats.documentVideoAttribute
+		: mime ? stats.documentVideoMime : stats.documentOther);
+}
+
+void CountHistoryMessage(VideoFiles::ScanSourceStats &stats, const MTPMessage &message) {
+	++stats.messagesScanned;
+	message.match([&](const MTPDmessage &data) {
+		stats.messageNoForwards += data.is_noforwards();
+		stats.richMessage += bool(data.vrich_message());
+		const auto media = data.vmedia();
+		if (!media || media->type() == mtpc_messageMediaEmpty) {
+			++stats.noMedia;
+			return;
+		}
+		switch (media->type()) {
+		case mtpc_messageMediaDocument:
+			CountDocumentMedia(stats, media->c_messageMediaDocument());
+			break;
+		case mtpc_messageMediaPhoto: ++stats.photo; break;
+		case mtpc_messageMediaWebPage: {
+			++stats.webpage;
+			const auto &page = media->c_messageMediaWebPage().vwebpage();
+			if (page.type() == mtpc_webPage) {
+				const auto &full = page.c_webPage();
+				stats.webpageWithEmbed += bool(full.vembed_url());
+				stats.webpageVideoPreviewWithoutDocument += (ParseWebPageType(full) == WebPageType::Video)
+					&& bool(full.vphoto()) && !full.vdocument();
+			}
+		} break;
+		case mtpc_messageMediaPaidMedia: ++stats.paidMedia; break;
+		case mtpc_messageMediaPoll: ++stats.poll; break;
+		case mtpc_messageMediaUnsupported: ++stats.unsupported; break;
+		default: ++stats.other; break;
+		}
+	}, [&](const MTPDmessageService &) {
+		++stats.service;
+	}, [&](const MTPDmessageEmpty &) {
+		++stats.empty;
+	});
+}
+
 VideoRich::Selection SelectPageVideos(
 		const QVector<MTPDocument> &documents,
 		const QVector<MTPPageBlock> &blocks,
@@ -151,6 +216,7 @@ struct MessageVideoMedia {
 	Fn<bool()> partialWebPage;
 	Fn<void(AutomationExport)> block;
 	Fn<void(quint64, bool, bool)> unresolvedQuiz;
+	ScanMediaWatch *mediaWatch = nullptr;
 
 	template <typename Type>
 	void scan(const tl::conditional<Type> &value, bool restricted) {
@@ -185,6 +251,9 @@ struct MessageVideoMedia {
 		});
 	}
 	bool blockMutablePoll(const MTPDpoll &poll) {
+		if (mediaWatch) {
+			mediaWatch->observe({ Api::SharedHistoryMedia::Kind::Poll, poll.vid().v });
+		}
 		if (!automation || !AutomationData::MutablePollAttachments(
 				poll.is_open_answers(),
 				poll.is_closed(),
@@ -292,6 +361,13 @@ struct MessageVideoMedia {
 		}
 	}
 	void scan(const MTPWebPage &value, bool restricted) {
+		if (mediaWatch) {
+			value.match([&](const auto &data) {
+				if constexpr (requires { data.vid(); }) {
+					mediaWatch->observe({ Api::SharedHistoryMedia::Kind::WebPage, data.vid().v });
+				}
+			});
+		}
 		value.match([&](const MTPDwebPage &data) {
 			scan(data.vdocument(), restricted);
 			scan(data.vattributes(), restricted);
@@ -455,7 +531,7 @@ public:
 	[[nodiscard]] AutomationStart startAutomation(
 		not_null<PeerData*> peer,
 		const QString &folder,
-		bool rescan,
+		std::shared_ptr<ScanMediaWatch> mediaWatch,
 		bool partialHistory);
 	[[nodiscard]] bool automationFoundStoryAttachment(const QString &folder) const;
 	[[nodiscard]] bool manualExportOwns(const QString &folder) const;
@@ -530,6 +606,7 @@ private:
 		bool automation = false;
 		bool hasStoryAttachment = false;
 		bool rescan = false;
+		std::shared_ptr<ScanMediaWatch> mediaWatch;
 		bool partialHistory = false;
 		bool changed = false;
 		bool unstableSnapshot = false;
@@ -816,7 +893,7 @@ VideoManager::Impl::Job &VideoManager::Impl::create(
 AutomationStart VideoManager::Impl::startAutomation(
 		not_null<PeerData*> peer,
 		const QString &folder,
-		bool rescan,
+		std::shared_ptr<ScanMediaWatch> mediaWatch,
 		bool partialHistory) {
 	if (manualExportOwns(folder)) {
 		return AutomationStart::ManualConflict;
@@ -843,7 +920,8 @@ AutomationStart VideoManager::Impl::startAutomation(
 	auto &job = selected ? *selected : create(peer, parent, folder);
 	job.automation = true;
 	job.folder = folder;
-	job.rescan = rescan;
+	job.rescan = bool(mediaWatch);
+	job.mediaWatch = std::move(mediaWatch);
 	job.accessLost = false;
 	job.partialHistory = partialHistory;
 	job.attention.reset();
@@ -872,6 +950,7 @@ bool VideoManager::Impl::manualExportOwns(const QString &folder) const {
 void VideoManager::Impl::stopAutomation(const QString &folder) {
 	for (const auto &job : _jobs) {
 		if (job->automation && job->folder == folder) {
+			job->mediaWatch.reset();
 			if (job->state == State::Preparing || job->state == State::Scanning
 				|| job->state == State::Downloading || job->state == State::Paused) {
 				stop(*job, State::Cancelled);
@@ -1025,6 +1104,7 @@ void VideoManager::Impl::prepare(Job &value) {
 				error = VideoFiles::Read(folder, manifest);
 				manifest.scanComplete = false;
 				manifest.unavailable = 0;
+				manifest.scanStats.clear();
 				manifest.telegramDownloadsOnly = initial.privateFiles;
 				if (error.isEmpty() && !initial.privateFiles) {
 					error = ValidateExisting(folder, manifest, *cancelled);
@@ -1312,6 +1392,16 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 		job.needsSave = true;
 		return;
 	}
+	const auto source = job.sources[job.source];
+	const auto requiresBypass = !source->allowsForwarding();
+	if (job.manifest.scanStats.size() == job.source) {
+		job.manifest.scanStats.push_back({
+			.requiresBypass = requiresBypass,
+			.bypassEnabled = _session->settings().bypassCopyProtection(),
+		});
+	}
+	auto &stats = job.manifest.scanStats[job.source];
+	++stats.historyPages;
 	if (messages.isEmpty()) {
 		if (++job.source < int(job.sources.size())) {
 			job.offset = job.snapshot = 0;
@@ -1319,6 +1409,8 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 			job.state = State::Failed;
 			job.error = u"Telegram did not reveal the full quiz solution."_q;
 		} else if (job.rescan) {
+			job.mediaWatch->finish();
+			job.mediaWatch.reset();
 			if (!job.partialHistory) {
 				const auto keys = QSet<QString>(job.discovered.keyBegin(), job.discovered.keyEnd());
 				job.changed |= !AutomationData::SameOccurrences(job.manifest, keys);
@@ -1337,10 +1429,9 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 	}
 	auto minimum = std::numeric_limits<int>::max();
 	auto maximum = 0;
-	const auto source = job.sources[job.source];
 	for (const auto &message : messages) {
 		const auto origin = FullMsgId(source->id, IdFromMessage(message));
-		const auto requiresBypass = !source->allowsForwarding();
+		CountHistoryMessage(stats, message);
 		scanMessageMedia(job, origin, message, requiresBypass);
 		if (job.hasStoryAttachment || job.state != State::Scanning) {
 			job.state = State::Failed;
@@ -1470,6 +1561,7 @@ MessageVideoMedia VideoManager::Impl::mediaVisitor(Job &job, FullMsgId origin) {
 				++job.manifest.unavailable;
 			}
 		},
+		job.mediaWatch.get(),
 	};
 }
 
@@ -2111,9 +2203,9 @@ void VideoManager::show() {
 AutomationStart VideoManager::startAutomation(
 		not_null<PeerData*> peer,
 		const QString &folder,
-		bool rescan,
+		std::shared_ptr<ScanMediaWatch> mediaWatch,
 		bool partialHistory) {
-	return _impl->startAutomation(peer, folder, rescan, partialHistory);
+	return _impl->startAutomation(peer, folder, std::move(mediaWatch), partialHistory);
 }
 
 bool VideoManager::automationFoundStoryAttachment(const QString &folder) const {
