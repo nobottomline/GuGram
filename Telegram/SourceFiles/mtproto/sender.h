@@ -300,6 +300,10 @@ public:
 			return *this;
 		}
 
+		void sendOnce(std::shared_ptr<details::OneShotRequest> oneShot) noexcept {
+			_oneShot = std::move(oneShot);
+		}
+
 		mtpRequestId send() {
 			const auto id = sender()->_instance->send(
 				_request,
@@ -308,13 +312,15 @@ public:
 				takeDcId(),
 				takeCanWait(),
 				takeAfter(),
-				takeOverrideRequestId());
+				takeOverrideRequestId(),
+				std::move(_oneShot));
 			registerRequest(id);
 			return id;
 		}
 
 	private:
 		Request _request;
+		std::shared_ptr<details::OneShotRequest> _oneShot;
 
 	};
 

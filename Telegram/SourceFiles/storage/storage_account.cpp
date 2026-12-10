@@ -1763,6 +1763,10 @@ bool Account::hasDraftCursors(PeerId peer) {
 	return _draftCursorsMap.contains(peer);
 }
 
+bool Account::hasUnreadDraft(PeerId peer) const {
+	return _draftsNotReadMap.contains(peer);
+}
+
 bool Account::hasDraft(PeerId peer) {
 	return _draftsMap.contains(peer);
 }

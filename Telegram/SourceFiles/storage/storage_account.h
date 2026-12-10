@@ -102,6 +102,7 @@ public:
 	void writeDraftCursors(not_null<History*> history);
 	[[nodiscard]] bool hasDraftCursors(PeerId peerId);
 	[[nodiscard]] bool hasDraft(PeerId peerId);
+	[[nodiscard]] bool hasUnreadDraft(PeerId peerId) const;
 
 	void writeFileLocation(
 		MediaKey location,

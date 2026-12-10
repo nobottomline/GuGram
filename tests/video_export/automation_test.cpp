@@ -2,6 +2,7 @@
 #include "export/export_automation_disk.h"
 #include "export/export_video_extended_media.h"
 #include "export/export_video_rich.h"
+#include "mtproto/details/mtproto_one_shot_request.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QCryptographicHash>
@@ -85,6 +86,309 @@ void TestCommands() {
 		{ u"schema"_s, 1 }, { u"enabled"_s, false },
 		{ u"root"_s, u"/private/example"_s }, { u"command"_s, u"$r2"_s },
 	}), "disabled config");
+}
+
+void TestOneShotTransportHandoff() {
+	using MTP::details::OneShotRequest;
+	using MTP::details::ReadSuspendAwareTime;
+	using MTP::details::SuspendAwareTime;
+	using Outcome = OneShotRequest::Outcome;
+	const auto queuedAt = SuspendAwareTime{ 1'000, 200 };
+	const auto until = 2'000;
+	const auto connection = 7;
+	auto asleep = OneShotRequest(queuedAt, until, connection);
+	Check(!asleep.tryHandOff({ 2'001, 1'200 }, connection)
+		&& asleep.outcome() == Outcome::DefinitelyNotSent,
+		"sleep advances the transport deadline even when awake time hardly changes");
+	auto shortSleep = OneShotRequest(queuedAt, until, connection);
+	Check(!shortSleep.tryHandOff({ 1'500, 300 }, connection),
+		"even a shorter sleep invalidates a queued snapshot before its deadline");
+	auto atDeadline = OneShotRequest(queuedAt, until, connection);
+	Check(!atDeadline.tryHandOff({ until, queuedAt.suspended }, connection)
+		&& atDeadline.outcome() == Outcome::DefinitelyNotSent,
+		"the last transport check uses an exclusive deadline");
+	auto boundary = OneShotRequest(queuedAt, until, connection);
+	boundary.expire({ until, queuedAt.suspended });
+	Check(boundary.outcome() == Outcome::DefinitelyNotSent
+		&& !boundary.tryHandOff({ until - 1, queuedAt.suspended }, connection),
+		"expiry can settle an offline queue without racing a later transport handoff");
+	auto dropped = OneShotRequest(queuedAt, until, connection);
+	dropped.drop();
+	Check(dropped.outcome() == Outcome::DefinitelyNotSent
+		&& !dropped.tryHandOff(queuedAt, connection),
+		"a removed request cannot be sent later");
+	auto reconnect = OneShotRequest(queuedAt, until, connection);
+	Check(!reconnect.tryHandOff(queuedAt, connection + 1)
+		&& reconnect.outcome() == Outcome::DefinitelyNotSent,
+		"a replacement connection cannot use the old snapshot");
+	auto sent = OneShotRequest(queuedAt, until, connection);
+	Check(sent.tryHandOff({ until - 1, queuedAt.suspended }, connection)
+		&& !sent.tryHandOff({ until - 1, queuedAt.suspended }, connection),
+		"a valid request is handed off exactly once");
+	sent.drop();
+	sent.expire({ until, queuedAt.suspended });
+	Check(sent.outcome() == Outcome::HandedOff,
+		"expiry and reconnect never reclassify a handed-off write as not sent");
+	const auto clock = ReadSuspendAwareTime();
+	Check(ReadSuspendAwareTime().now >= clock.now, "the platform clock is monotonic");
+}
+
+void TestStatusDraftDeadline() {
+	const auto start = StatusDraftReadContext{ 1'000, 50, 7, 19 };
+	auto permit = StatusDraftPermission();
+	Check(permit.remaining(start) == 0, "no authorization before the fresh read starts");
+	permit.start(start);
+	auto later = start;
+	later.now += kStatusDraftReadLimit - 1;
+	Check(permit.remaining(later) == 1, "read and callback share the same deadline");
+	++later.now;
+	Check(permit.remaining(later) == 0, "the dispatch deadline is exclusive");
+	later = start;
+	++later.pauseGeneration;
+	Check(permit.remaining(later) == 0, "a pause followed by unpause invalidates the read");
+	later = start;
+	++later.connectionGeneration;
+	Check(permit.remaining(later) == 0, "being connected again cannot reuse the old read");
+	later = start;
+	later.suspended += 100;
+	Check(permit.remaining(later) == 0, "suspend invalidates even before the deadline");
+	permit.observe(109, 110);
+	Check(permit.remaining(start) > 0, "an older update does not invalidate the read");
+	permit.observe(110, 110);
+	Check(permit.remaining(start) == 0, "same-second updates cannot reuse the read");
+	permit.start(start);
+	permit.observe(0, 110);
+	Check(permit.remaining(start) == 0, "an undated empty draft also invalidates the read");
+}
+
+void TestStatusDrafts() {
+	auto job = Example();
+	const auto command = DraftSnapshot{ { .text = u"  $r2\n"_s }, 100 };
+	job.acceptedDraft = command.version();
+	job.state = State::Exporting;
+	auto manifest = Export::VideoFiles::Manifest{ job.target.account, job.target.peer };
+	manifest.entries.insert(u"first"_s, { .status = u"complete"_s });
+	manifest.entries.insert(u"second"_s, { .status = u"downloading"_s });
+	auto progress = QJsonObject{
+		{ u"schema"_s, 1 }, { u"account"_s, job.target.account },
+		{ u"peer"_s, job.target.peer }, { u"run"_s, job.run() },
+		{ u"total"_s, 3 }, { u"inCloud"_s, 3 },
+	};
+	const auto text = StatusDraftText(job, manifest, progress);
+	Check(text == u"⏳ r2: скачано 1 из 2+ · в облаке 1 из 2+"_s && !IsCommand(text),
+		"clamp the cloud count to downloaded entries and use the manifest total");
+	Check(IsStatusDraft(DraftSnapshot{ { .text = text }, 100 }), "display own status as preview only");
+	Check(!IsStatusDraft(DraftSnapshot{ { .text = text, .noWebpage = true }, 100 })
+		&& !IsStatusDraft(command)
+		&& !IsStatusDraft(DraftSnapshot{ { .text = text + u" edited"_s }, 100 }),
+		"ordinary and edited drafts still apply to the composer");
+	manifest.scanComplete = true;
+	progress.insert(u"run"_s, u"111_222@123"_s);
+	for (const auto &missingOrStale : { progress, QJsonObject() }) {
+		Check(StatusDraftText(job, manifest, missingOrStale)
+			== u"⏳ r2: скачано 1 из 2 · в облаке 0 из 2"_s,
+			"missing and old progress reports count as zero");
+	}
+
+	auto record = StatusDraftRecord();
+	const auto check = [&](std::optional<DraftSnapshot> current, qint64 now, qint64 next,
+			const QString &candidate, bool localUnsynced = false) {
+		return CheckStatusDraft(job, record, current, candidate, now, next, localUnsynced);
+	};
+	Check(check(command, 100, 0, text) == StatusDraftAction::Write,
+		"authorize the exact recorded command");
+	Check(check(std::nullopt, 100, 0, text) == StatusDraftAction::Wait,
+		"an unavailable server snapshot is not an empty draft");
+	Check(check(DraftSnapshot{ {}, 101 }, 100, 0, text) == StatusDraftAction::Write,
+		"a confirmed empty draft is writable, with or without a server date");
+	Check(check(DraftSnapshot(), 100, 0, text, true) == StatusDraftAction::Wait
+		&& check(command, 100, 0, text, true) == StatusDraftAction::Wait,
+		"local unsynced input blocks even an otherwise writable server draft");
+
+	const auto sent = DraftContent{ .text = text };
+	const auto saved = DraftSnapshot{ sent, 110 };
+	const auto mutations = std::vector<void (*)(DraftContent&)>{
+		[](auto &draft) { draft.text += u"!"_s; },
+		[](auto &draft) { draft.entities = "entities"; },
+		[](auto &draft) { draft.reply = "reply"; },
+		[](auto &draft) { draft.media = "media"; },
+		[](auto &draft) { draft.noWebpage = true; },
+		[](auto &draft) { draft.invertMedia = true; },
+		[](auto &draft) { draft.effect = 0; },
+		[](auto &draft) { draft.suggestedPost = "post"; },
+		[](auto &draft) { draft.richMessage = "rich"; },
+	};
+	for (const auto mutate : mutations) {
+		auto changedCommand = command;
+		mutate(changedCommand.content);
+		Check(check(changedCommand, 100, 1000, text) == StatusDraftAction::Stop,
+			"any changed command field loses ownership, even in the throttle window");
+		auto changedResult = saved;
+		mutate(changedResult.content);
+		Check(!ConfirmStatusDraft(true, sent, changedResult),
+			"a successful save does not authorize a readback with any changed field");
+	}
+	Check(check(DraftSnapshot{ command.content, 101 }, 100, 0, text) == StatusDraftAction::Stop,
+		"the same command with a new server date is a distinct draft");
+	Check(check(DraftSnapshot{ { .noWebpage = true }, 101 }, 100, 0, text) == StatusDraftAction::Stop,
+		"blank text with other draft content is not empty");
+	Check(!ConfirmStatusDraft(false, sent, saved)
+		&& !ConfirmStatusDraft(true, sent, std::nullopt)
+		&& !ConfirmStatusDraft(true, sent, DraftSnapshot{ sent, 0 }),
+		"refusal, missing readback and missing server date never confirm ownership");
+	record.last = ConfirmStatusDraft(true, sent, saved);
+	Check(record.last == saved.version(), "readback records the actual server date and fields");
+
+	job.state = State::Attention;
+	job.detail = u"Недоступное видео"_s;
+	const auto attention = StatusDraftText(job);
+	Check(attention == u"⚠ r2: Недоступное видео"_s && !IsCommand(attention),
+		"format attention without a command prefix");
+	const auto next = 100 + kStatusDraftInterval;
+	Check(check(saved, next - 1, next, attention) == StatusDraftAction::Wait
+		&& check(saved, next, next, attention) == StatusDraftAction::Write,
+		"a status can replace the exact saved version after 30 seconds");
+	Check(check(saved, next, next, text) == StatusDraftAction::Wait
+		&& check(DraftSnapshot(), next, next, text) == StatusDraftAction::Wait
+		&& check(DraftSnapshot{ sent, 111 }, next, next, attention) == StatusDraftAction::Stop,
+		"unchanged text is skipped and a different server date loses ownership");
+	auto changed = saved;
+	changed.content.reply = "reply";
+	Check(check(changed, next, next, attention) == StatusDraftAction::Stop,
+		"a confirmed status with the same text and date does not own a newly added reply");
+	record.last = DraftVersion{ text, 110 };
+	Check(check(saved, next, next, attention) == StatusDraftAction::Stop,
+		"a legacy text-and-date record cannot prove ownership");
+	record.last = saved.version();
+	record.stopped = true;
+	Check(check(DraftSnapshot(), next, next, attention) == StatusDraftAction::Stop,
+		"an empty draft cannot rearm a run after refusal");
+	record.stopped = false;
+	record.last.reset();
+	Check(check(saved, next, next, attention) == StatusDraftAction::Stop,
+		"a write interrupted before readback cannot establish ownership");
+	record.last = saved.version();
+	job.acceptedDraft.reset();
+	for (const auto phase : { State::Rescanning, State::Deleting, State::Done }) {
+		job.state = phase;
+		Check(StatusDraftText(job).isEmpty()
+			&& check(saved, next, next, attention) == StatusDraftAction::Stop,
+			"there is no draft write during the final rescan or deletion");
+	}
+	job.state = State::Attention;
+	job.statusClosed = true;
+	Check(StatusDraftText(job).isEmpty(), "attention after entering the final rescan cannot write");
+	job.statusClosed = false;
+	record = {};
+	for (const auto &origin : { u"saved"_s, u"agent"_s }) {
+		job.origin = origin;
+		Check(check(DraftSnapshot(), next, next, attention) == StatusDraftAction::Write
+			&& check(command, next, next, attention) == StatusDraftAction::Stop,
+			"a run without a command draft may use an explicitly empty draft only");
+	}
+}
+
+void TestStatusDraftStore() {
+	auto root = QTemporaryDir();
+	const auto account = u"111"_s;
+	const auto peer = u"222"_s;
+	const auto title = u"Example"_s;
+	const auto store = Store(root.path(), account);
+	const auto command = DraftSnapshot{ { .text = u" $r2 "_s, .entities = "entities" }, 100 }.version();
+	Check(root.isValid() && store.prepare() && store.queueDraft(peer, command)
+		&& store.queueDraft(peer, { u"$r2"_s, command.date }),
+		"persist the first exact command snapshot for its server date");
+	const auto reopened = Store(root.path(), account);
+	auto job = reopened.acceptDraft(peer, title, command.date).job.value();
+	Check(job.acceptedDraft == command && reopened.jobs().value(peer).acceptedDraft == command,
+		"preserve the exact command fields and date through intake and restart");
+	auto manifest = Export::VideoFiles::Manifest{ account, peer };
+	manifest.telegramDownloadsOnly = true;
+	manifest.scanComplete = true;
+	const auto entry = Export::VideoFiles::Entry{
+		peer, u"10"_s, u"20"_s, u"video.mp4"_s, 1, u"complete"_s,
+	};
+	manifest.entries.insert(Export::VideoFiles::Key(entry), entry);
+	Check(Export::VideoFiles::Write(store.folder(job), manifest).isEmpty()
+		&& QDir(root.path()).mkdir(u"progress"_s), "write synthetic metadata only");
+	WriteJson(root.filePath(u"progress/111_222.json"_s), {
+		{ u"schema"_s, 1 }, { u"account"_s, account }, { u"peer"_s, peer },
+		{ u"run"_s, job.run() }, { u"total"_s, 1 }, { u"inCloud"_s, 1 },
+	});
+	Check(reopened.statusText(job) == u"⏳ r2: скачано 1 из 1 · в облаке 1 из 1"_s,
+		"read server-independent counts from the actual shared file paths");
+	auto record = StatusDraftRecord{
+		.last = DraftSnapshot{ { .text = StatusDraftText(job) }, 110 }.version(),
+		.stopped = true,
+	};
+	Check(store.saveStatusDraft(job, record) && reopened.statusDraft(job).stopped
+		&& reopened.statusDraft(job).last == record.last,
+		"restore the stop flag and the last server version");
+	for (const auto phase : { State::Exported, State::Rescanning, State::Exported }) {
+		job.state = phase;
+		Check(store.update(job), "advance through and back out of the final rescan");
+	}
+	Check(reopened.jobs().value(peer).statusClosed
+		&& !StatusDraftEligible(reopened.jobs().value(peer)),
+		"the final rescan boundary survives rollback without entering deletion");
+	const auto retry = DraftSnapshot{ { .text = u"$r2"_s }, 120 }.version();
+	Check(store.queueDraft(peer, retry), "observe a new command");
+	const auto next = store.acceptDraft(peer, title, retry.date).job.value();
+	Check(next.acceptedDraft == retry && StatusDraftEligible(next)
+		&& !reopened.statusDraft(next).stopped && !reopened.statusDraft(next).last,
+		"a new run never inherits ownership or a stop from the previous run");
+	auto agent = store.acceptRequest({ account, peer }, title, u"request-1"_s).job.value();
+	Check(!agent.acceptedDraft && StatusDraftEligible(agent),
+		"an agent run starts with no owned draft and is eligible for an empty one");
+	for (const auto phase : { State::Exported, State::Rescanning, State::Deleting, State::Attention }) {
+		agent.state = phase;
+		Check(store.update(agent), "advance an agent run into deletion and then attention");
+	}
+	Check(!StatusDraftEligible(reopened.jobs().value(peer)),
+		"an agent run cannot write status after its first deletion phase, even after restart");
+}
+
+void TestStatusSaveDoesNotGateCommandsOrDeletion() {
+	auto root = QTemporaryDir();
+	const auto account = u"111"_s;
+	const auto peer = u"222"_s;
+	const auto title = u"Example"_s;
+	const auto store = Store(root.path(), account);
+	Check(root.isValid() && store.prepare(), "prepare an isolated automation store");
+	const auto old = store.acceptDraft(peer, title, 100).job.value();
+	const auto statusText = StatusDraftText(old);
+	const auto statusPath = root.filePath(u"gugram/111/status/222.json"_s);
+	Check(store.saveStatusDraft(old, {}), "create the status directory");
+	auto legacy = SerializeStatusDraft({}, old);
+	legacy.insert(u"pending"_s, true);
+	legacy.insert(u"pendingText"_s, statusText);
+	WriteJson(statusPath, legacy);
+
+	const auto reopened = Store(root.path(), account);
+	const auto unconfirmed = DraftSnapshot{ { .text = statusText }, 101 };
+	const auto record = reopened.statusDraft(old);
+	Check(!record.last && !record.stopped
+		&& CheckStatusDraft(old, record, unconfirmed, u"new status"_s, 0, 0) == StatusDraftAction::Stop
+		&& CheckStatusDraft(old, record, DraftSnapshot(), statusText, 0, 0) == StatusDraftAction::Write,
+		"a legacy marker cannot prove ownership or suppress a fresh write to an empty draft");
+	Check(reopened.queueDraft(peer, { u"$r2"_s, 102 }), "observe a new command");
+	auto next = reopened.acceptDraft(peer, title, 102).job.value();
+	Check(next.acceptedAt > old.acceptedAt && reopened.statusDraft(next) == StatusDraftRecord(),
+		"a new command starts a run without waiting for an old status save");
+
+	for (const auto phase : { State::Exported, State::Rescanning, State::Deleting }) {
+		next.state = phase;
+		Check(reopened.update(next), "advance independently of the unresolved status save");
+	}
+	Check(reopened.requestDeletionConfirmation(next, u"nonce"_s),
+		"publish a fresh confirmation without settling an old status save");
+	next = reopened.jobs().value(peer);
+	Check(reopened.armDeletion(next, 42) && reopened.deletionStillArmed(next, 42),
+		"the legacy marker does not gate the final deletion authorization");
+	auto file = QFile(statusPath);
+	Check(file.open(QIODevice::ReadOnly)
+		&& QJsonDocument::fromJson(file.readAll()).object() == legacy,
+		"command intake and deletion never need to clear or reconcile an old status marker");
 }
 
 void TestRecordsAndCoverage() {
@@ -593,7 +897,7 @@ void TestManifestFifo() {
 	Check(QDir().mkdir(folder) && ::mkfifo(fifo.constData(), 0600) == 0,
 		"put a FIFO with no writer in place of the manifest");
 
-	Check(store.queueDraft(u"222"_s, 100), "observe a command for the affected chat");
+	Check(store.queueDraft(u"222"_s, { u"$r2"_s, 100 }), "observe a command for the affected chat");
 	const auto affected = store.acceptDraft(u"222"_s, title, 100);
 	Check(affected.handled && affected.job && store.folder(*affected.job) == folder
 		&& store.pendingDrafts().isEmpty(), "the FIFO must not block command intake");
@@ -1178,7 +1482,7 @@ void TestDraftQueueDuringDeletion() {
 	const auto peer = u"222"_s;
 	const auto title = u"Example"_s;
 	const auto store = Store(temp.path(), account);
-	Check(temp.isValid() && store.queueDraft(peer, 100) && store.prepare(),
+	Check(temp.isValid() && store.queueDraft(peer, { u"$r2"_s, 100 }) && store.prepare(),
 		"observe the draft even before the regular store is prepared");
 	auto job = store.acceptDraft(peer, title, 100).job.value();
 	Check(store.pendingDrafts().isEmpty(), "acknowledge an accepted observation");
@@ -1189,8 +1493,8 @@ void TestDraftQueueDuringDeletion() {
 	Check(store.requestDeletionConfirmation(job, u"nonce"_s), "publish a nonce");
 	job = store.jobs().value(peer);
 	Check(store.armDeletion(job, 42), "arm the old deletion");
-	Check(store.queueDraft(peer, 101) && store.queueDraft(peer, 101)
-		&& store.queueDraft(peer, 102) && !store.queueDraft(peer, 0),
+	Check(store.queueDraft(peer, { u"$r2"_s, 101 }) && store.queueDraft(peer, { u"$r2"_s, 101 })
+		&& store.queueDraft(peer, { u"$r2"_s, 102 }) && !store.queueDraft(peer, { u"$r2"_s, 0 }),
 		"durably stage unique valid observations while deletion is armed");
 	const auto reopened = Store(temp.path(), account);
 	Check(reopened.pendingDrafts() == QVector<std::pair<QString, int>>{ { peer, 101 }, { peer, 102 } }
@@ -1207,7 +1511,7 @@ void TestDraftQueueDuringDeletion() {
 	Check(next.handled && next.job && next.job->acceptedAt > job.acceptedAt
 		&& !next.job->deleteMaxId && reopened.pendingDrafts().size() == 1,
 		"accept the observed draft after reconciliation and archival");
-	Check(reopened.queueDraft(peer, 101), "stage a repeated observation");
+	Check(reopened.queueDraft(peer, { u"$r2"_s, 101 }), "stage a repeated observation");
 	const auto duplicate = reopened.acceptDraft(peer, title, 101);
 	Check(duplicate.handled && !duplicate.job && reopened.pendingDrafts().size() == 1,
 		"acknowledge a replay without losing the other queued date");
@@ -1563,6 +1867,11 @@ int main(int argc, char *argv[]) {
 	}
 #endif // Q_OS_UNIX
 	TestCommands();
+	TestOneShotTransportHandoff();
+	TestStatusDraftDeadline();
+	TestStatusDrafts();
+	TestStatusDraftStore();
+	TestStatusSaveDoesNotGateCommandsOrDeletion();
 	TestRecordsAndCoverage();
 	TestClosedMediaCannotAuthorizeDeletion();
 	TestMutablePollAndAmbiguousFileBlockVerifiedVideo();

@@ -108,13 +108,16 @@ void ApplyPeerCloudDraft(
 		const MTPDdraftMessage &draft) {
 	const auto history = session->data().history(peerId);
 	const auto date = draft.vdate().v;
-	const auto automation = (!topicRootId && !monoforumPeerId)
-		? session->automation() : nullptr;
+	const auto chatLevel = !topicRootId && !monoforumPeerId;
+	const auto previewOnly = chatLevel && Export::Automation::IsStatusDraft(draft);
+	const auto automation = chatLevel ? session->automation() : nullptr;
 	if (automation) {
-		automation->cloudDraftChanged(peerId, date, qs(draft.vmessage()));
+		automation->cloudDraftChanged(peerId, draft);
 	}
-	if (history->skipCloudDraftUpdate(topicRootId, monoforumPeerId, date)) {
-		if (automation) {
+	if (history->skipCloudDraftUpdate(topicRootId, monoforumPeerId, date, previewOnly)) {
+		// A skipped status draft can never be a command, so it needs no
+		// re-read and must not hold back deletion.
+		if (automation && !previewOnly) {
 			automation->cloudDraftSkipped(peerId);
 		}
 		return;
@@ -173,6 +176,7 @@ void ApplyPeerCloudDraft(
 		MessageCursor(Ui::kQFixedMax, Ui::kQFixedMax, Ui::kQFixedMax),
 		std::move(webpage));
 	cloudDraft->date = date;
+	cloudDraft->previewOnly = previewOnly;
 	cloudDraft->richMessage = richMessage;
 	cloudDraft->richMessageSummary = Iv::FlattenRichPageSummary(richMessage);
 
@@ -187,17 +191,26 @@ void ClearPeerCloudDraft(
 		PeerId monoforumPeerId,
 		TimeId date) {
 	const auto history = session->data().history(peerId);
-	if (history->skipCloudDraftUpdate(topicRootId, monoforumPeerId, date)) {
-		if (!topicRootId && !monoforumPeerId) {
-			if (const auto automation = session->automation()) {
-				automation->cloudDraftSkipped(peerId);
-			}
+	const auto automation = (!topicRootId && !monoforumPeerId)
+		? session->automation() : nullptr;
+	if (automation) {
+		automation->cloudDraftCleared(peerId, date);
+	}
+	const auto previous = history->cloudDraft(topicRootId, monoforumPeerId);
+	const auto previewOnly = previous && previous->previewOnly;
+	if (history->skipCloudDraftUpdate(topicRootId, monoforumPeerId, date, previewOnly)) {
+		// A skipped status draft can never be a command, so it needs no
+		// re-read and must not hold back deletion.
+		if (automation && !previewOnly) {
+			automation->cloudDraftSkipped(peerId);
 		}
 		return;
 	}
 
 	history->clearCloudDraft(topicRootId, monoforumPeerId);
-	history->applyCloudDraft(topicRootId, monoforumPeerId);
+	if (!previewOnly) {
+		history->applyCloudDraft(topicRootId, monoforumPeerId);
+	}
 }
 
 void SetChatLinkDraft(not_null<PeerData*> peer, TextWithEntities draft) {

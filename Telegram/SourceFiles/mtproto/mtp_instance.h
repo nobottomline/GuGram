@@ -92,6 +92,7 @@ public:
 	void restart();
 	void restart(ShiftedDcId shiftedDcId);
 	int32 dcstate(ShiftedDcId shiftedDcId = 0);
+	[[nodiscard]] uint64 connectionGeneration() const;
 	QString dctransport(ShiftedDcId shiftedDcId = 0);
 	void ping();
 	void cancel(mtpRequestId requestId);
@@ -155,13 +156,16 @@ public:
 			ShiftedDcId shiftedDcId = 0,
 			crl::time msCanWait = 0,
 			mtpRequestId afterRequestId = 0,
-			mtpRequestId overrideRequestId = 0) {
+			mtpRequestId overrideRequestId = 0,
+			std::shared_ptr<details::OneShotRequest> oneShot = nullptr) {
 		const auto requestId = overrideRequestId
 			? overrideRequestId
 			: details::GetNextRequestId();
+		auto serialized = details::SerializedRequest::Serialize(request);
+		serialized->oneShot = std::move(oneShot);
 		sendSerialized(
 			requestId,
-			details::SerializedRequest::Serialize(request),
+			std::move(serialized),
 			std::move(callbacks),
 			shiftedDcId,
 			msCanWait,
@@ -177,14 +181,16 @@ public:
 			ShiftedDcId shiftedDcId = 0,
 			crl::time msCanWait = 0,
 			mtpRequestId afterRequestId = 0,
-			mtpRequestId overrideRequestId = 0) {
+			mtpRequestId overrideRequestId = 0,
+			std::shared_ptr<details::OneShotRequest> oneShot = nullptr) {
 		return send(
 			request,
 			ResponseHandler{ std::move(onDone), std::move(onFail) },
 			shiftedDcId,
 			msCanWait,
 			afterRequestId,
-			overrideRequestId);
+			overrideRequestId,
+			std::move(oneShot));
 	}
 
 	template <typename Request>

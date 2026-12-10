@@ -1,5 +1,7 @@
 #include "export/export_automation_data.h"
 
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QDataStream>
 #include <QtCore/QDir>
 #include <QtCore/QJsonArray>
 #include <QtCore/QRegularExpression>
@@ -18,6 +20,8 @@ namespace {
 constexpr auto kStates = std::array{
 	u"exporting", u"exported", u"rescanning", u"deleting", u"done", u"attention",
 };
+const auto kStatusProgress = QStringLiteral("⏳ r2: скачано %1 из %2 · в облаке %3 из %2");
+const auto kStatusAttentionPrefix = QStringLiteral("⚠ r2: ");
 constexpr auto kConfirmationTtl = 60000;
 constexpr auto kMaxRescanRestarts = 5;
 
@@ -52,6 +56,39 @@ bool ValidFolder(const QString &folder, const Target &target) {
 }
 
 } // namespace
+
+std::optional<DraftVersion> ParseDraftVersion(const QJsonObject &json) {
+	const auto text = json.value(u"text"_s).toString();
+	const auto date = json.value(u"date"_s).toInt();
+	const auto fields = json.value(u"fields"_s);
+	if (text.isEmpty() || date <= 0 || (!fields.isUndefined() && !ValidSha(fields.toString()))) {
+		return std::nullopt;
+	}
+	return DraftVersion{ text, date, QByteArray::fromHex(fields.toString().toLatin1()) };
+}
+
+QJsonObject SerializeDraftVersion(const DraftVersion &draft) {
+	auto json = QJsonObject{ { u"text"_s, draft.text }, { u"date"_s, draft.date } };
+	if (!draft.fieldsHash.isEmpty()) {
+		json.insert(u"fields"_s, QString::fromLatin1(draft.fieldsHash.toHex()));
+	}
+	return json;
+}
+
+bool DraftSnapshot::empty() const {
+	return content == DraftContent();
+}
+
+DraftVersion DraftSnapshot::version() const {
+	auto fields = QByteArray();
+	auto stream = QDataStream(&fields, QIODeviceBase::WriteOnly);
+	stream.setVersion(QDataStream::Qt_6_0);
+	stream << content.entities << content.reply << content.media
+		<< content.noWebpage << content.invertMedia
+		<< content.effect.has_value() << content.effect.value_or(0)
+		<< content.suggestedPost << content.richMessage;
+	return { content.text, date, QCryptographicHash::hash(fields, QCryptographicHash::Sha256) };
+}
 
 void SavedHistorySync::invalidate() {
 	++_revision;
@@ -206,6 +243,139 @@ bool IsCommand(const QString &text) {
 	return text.trimmed().compare(u"$r2"_s, Qt::CaseInsensitive) == 0;
 }
 
+void StatusDraftPermission::start(StatusDraftReadContext context) {
+	_start = context;
+}
+
+void StatusDraftPermission::invalidate() {
+	_start.reset();
+}
+
+void StatusDraftPermission::observe(int date, int floor) {
+	if (!date || date >= floor) {
+		invalidate();
+	}
+}
+
+qint64 StatusDraftPermission::remaining(StatusDraftReadContext context) const {
+#ifdef Q_OS_WIN
+	constexpr auto kClockGranularity = 32;
+#else
+	constexpr auto kClockGranularity = 2;
+#endif
+	if (!_start || context.now < _start->now || _start->pauseGeneration != context.pauseGeneration
+		|| _start->connectionGeneration != context.connectionGeneration
+		|| std::abs(context.suspended - _start->suspended) > kClockGranularity) {
+		return 0;
+	}
+	return std::max(qint64(0), kStatusDraftReadLimit - (context.now - _start->now));
+}
+
+bool ClosesStatusDrafts(State state) {
+	return state == State::Rescanning || state == State::Deleting;
+}
+
+bool StatusDraftEligible(const Job &job) {
+	return !job.statusClosed && !ClosesStatusDrafts(job.state) && job.state != State::Done;
+}
+
+bool IsStatusDraftText(const QString &text) {
+	static const auto progress = QRegularExpression(
+		u"\\A⏳ r2: скачано [0-9]+ из ([0-9]+[+]?) · в облаке [0-9]+ из \\1\\z"_s);
+	return text.startsWith(kStatusAttentionPrefix) || progress.match(text).hasMatch();
+}
+
+bool IsStatusDraft(const DraftSnapshot &draft) {
+	return draft.date > 0 && IsStatusDraftText(draft.content.text)
+		&& draft.content == DraftContent{ .text = draft.content.text };
+}
+
+bool OwnsDraft(
+		const Job &job,
+		const StatusDraftRecord &record,
+		const DraftVersion &current) {
+	return !current.fieldsHash.isEmpty()
+		&& (current == job.acceptedDraft || current == record.last);
+}
+
+StatusDraftAction CheckStatusDraft(
+		const Job &job,
+		const StatusDraftRecord &record,
+		const std::optional<DraftSnapshot> &current,
+		const QString &text,
+		qint64 now,
+		qint64 nextWrite,
+		bool localInputUnsynced) {
+	if (!StatusDraftEligible(job) || record.stopped) {
+		return StatusDraftAction::Stop;
+	}
+	if (!current) {
+		return StatusDraftAction::Wait;
+	} else if (!current->empty() && !OwnsDraft(job, record, current->version())) {
+		return StatusDraftAction::Stop;
+	}
+	return (localInputUnsynced || text.isEmpty() || text == current->content.text
+		|| (record.last && text == record.last->text) || now < nextWrite)
+		? StatusDraftAction::Wait : StatusDraftAction::Write;
+}
+
+std::optional<DraftVersion> ConfirmStatusDraft(
+		bool saved,
+		const DraftContent &sent,
+		const std::optional<DraftSnapshot> &readback) {
+	return (saved && readback && readback->date > 0 && readback->content == sent)
+		? std::optional(readback->version()) : std::nullopt;
+}
+
+QString StatusDraftText(
+		const Job &job,
+		const VideoFiles::Manifest &manifest,
+		const QJsonObject &progress) {
+	if (!StatusDraftEligible(job)) {
+		return {};
+	} else if (job.state == State::Attention) {
+		return kStatusAttentionPrefix + job.detail;
+	}
+	const auto complete = std::count_if(
+		manifest.entries.cbegin(), manifest.entries.cend(),
+		[](const auto &entry) { return entry.status == u"complete"_s; });
+	const auto inCloud = Schema(progress)
+		&& progress.value(u"account"_s).toString() == job.target.account
+		&& progress.value(u"peer"_s).toString() == job.target.peer
+		&& progress.value(u"run"_s).toString() == job.run()
+		? std::max(0, progress.value(u"inCloud"_s).toInt()) : 0;
+	const auto total = QString::number(manifest.entries.size())
+		+ (manifest.scanComplete ? QString() : u"+"_s);
+	return kStatusProgress
+		.arg(complete).arg(total).arg(std::min<qsizetype>(inCloud, complete));
+}
+
+std::optional<StatusDraftRecord> ParseStatusDraft(
+		const QJsonObject &json, const Job &job) {
+	if (!Schema(json) || json.value(u"run"_s).toString() != job.run()) {
+		return std::nullopt;
+	}
+	const auto value = json.value(u"last"_s);
+	const auto last = ParseDraftVersion(value.toObject());
+	const auto stopped = json.value(u"stopped"_s);
+	if (!stopped.isBool()
+		|| (!value.isUndefined() && (!last || !IsStatusDraftText(last->text)))) {
+		return std::nullopt;
+	}
+	return StatusDraftRecord{ last, stopped.toBool() };
+}
+
+QJsonObject SerializeStatusDraft(const StatusDraftRecord &record, const Job &job) {
+	auto json = QJsonObject{
+		{ u"schema"_s, 1 }, { u"run"_s, job.run() },
+		{ u"stopped"_s, record.stopped },
+	};
+	if (record.last) {
+		json.insert(u"last"_s, SerializeDraftVersion(*record.last));
+	}
+	return json;
+}
+
 std::optional<Target> ParseRequest(const QJsonObject &json) {
 	return (json.size() == 3) ? ParseTarget(json) : std::nullopt;
 }
@@ -216,7 +386,7 @@ std::optional<Job> ParseJob(const QJsonObject &json) {
 		u"schema"_s, u"account"_s, u"peer"_s, u"folder"_s, u"origin"_s,
 		u"acceptedAt"_s, u"updatedAt"_s, u"state"_s, u"detail"_s,
 		u"deleteMaxId"_s, u"groupDeletion"_s, u"confirm"_s,
-		u"partialHistory"_s, u"rescanRestarts"_s,
+		u"partialHistory"_s, u"rescanRestarts"_s, u"acceptedDraft"_s, u"statusClosed"_s,
 	};
 	for (auto i = json.constBegin(); i != json.constEnd(); ++i) {
 		if (!fields.contains(i.key())) {
@@ -237,6 +407,9 @@ std::optional<Job> ParseJob(const QJsonObject &json) {
 	const auto confirm = json.value(u"confirm"_s);
 	const auto partial = json.value(u"partialHistory"_s);
 	const auto restarts = json.value(u"rescanRestarts"_s).toInt(-1);
+	const auto draft = json.value(u"acceptedDraft"_s);
+	const auto acceptedDraft = ParseDraftVersion(draft.toObject());
+	const auto statusClosed = json.value(u"statusClosed"_s);
 	const auto i = std::find_if(kStates.begin(), kStates.end(), [&](auto value) {
 		return state == QStringView(value);
 	});
@@ -251,7 +424,10 @@ std::optional<Job> ParseJob(const QJsonObject &json) {
 		|| (!partial.isUndefined() && (!partial.toBool()
 			|| state == u"exporting"_s))
 		|| (json.contains(u"rescanRestarts"_s) && (restarts < 0
-			|| restarts > kMaxRescanRestarts))) {
+			|| restarts > kMaxRescanRestarts))
+		|| (!draft.isUndefined() && (origin != u"draft"_s || !acceptedDraft
+			|| !IsCommand(acceptedDraft->text)))
+		|| (!statusClosed.isUndefined() && statusClosed != QJsonValue(true))) {
 		return std::nullopt;
 	}
 	return Job{
@@ -263,6 +439,8 @@ std::optional<Job> ParseJob(const QJsonObject &json) {
 		confirm.toString(),
 		partial.toBool(),
 		std::max(restarts, 0),
+		acceptedDraft,
+		statusClosed.toBool(),
 	};
 }
 
@@ -293,6 +471,12 @@ QJsonObject Serialize(const Job &job) {
 	}
 	if (job.rescanRestarts) {
 		result.insert(u"rescanRestarts"_s, job.rescanRestarts);
+	}
+	if (job.acceptedDraft) {
+		result.insert(u"acceptedDraft"_s, SerializeDraftVersion(*job.acceptedDraft));
+	}
+	if (job.statusClosed) {
+		result.insert(u"statusClosed"_s, true);
 	}
 	return result;
 }

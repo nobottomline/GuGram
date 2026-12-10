@@ -116,7 +116,8 @@ private:
 
 	bool sendSecureRequest(
 		SerializedRequest &&request,
-		bool needAnyResponse);
+		bool needAnyResponse,
+		OneShotRequest *oneShot = nullptr);
 	mtpRequestId wasSent(mtpMsgId msgId) const;
 
 	struct OuterInfo {

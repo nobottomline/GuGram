@@ -29,7 +29,7 @@ public:
 		const QString &title,
 		const QString &token) const;
 	void recoverCommands() const;
-	[[nodiscard]] bool queueDraft(const QString &peer, int date) const;
+	[[nodiscard]] bool queueDraft(const QString &peer, const DraftVersion &draft) const;
 	[[nodiscard]] QVector<std::pair<QString, int>> pendingDrafts() const;
 	[[nodiscard]] CommandAcceptance acceptDraft(
 		const QString &peer,
@@ -51,6 +51,9 @@ public:
 	[[nodiscard]] bool finishDeletion(Job job, std::optional<int> confirmedGroupBound) const;
 	[[nodiscard]] bool acknowledge(const QString &file, bool reject) const;
 	[[nodiscard]] std::optional<Verdict> verdict(const Job &job) const;
+	[[nodiscard]] QString statusText(const Job &job) const;
+	[[nodiscard]] StatusDraftRecord statusDraft(const Job &job) const;
+	[[nodiscard]] bool saveStatusDraft(const Job &job, const StatusDraftRecord &state) const;
 	[[nodiscard]] QByteArray verdictBytes(const Job &job, qint64 limit = kJsonFileMaxBytes) const;
 	[[nodiscard]] bool verdictUnchanged(const Job &job, const QByteArray &authorized) const;
 	[[nodiscard]] VideoFiles::Manifest manifest(
@@ -67,7 +70,8 @@ private:
 		const Target &target,
 		const QString &title,
 		const QString &origin,
-		const QString &token) const;
+		const QString &token,
+		std::optional<DraftVersion> draft = std::nullopt) const;
 	[[nodiscard]] bool recoverCommand(const QString &peer) const;
 	[[nodiscard]] bool quarantineCommand(const QString &peer, const QString &file) const;
 	[[nodiscard]] std::optional<Job> currentJob(const QString &peer) const;
@@ -75,6 +79,7 @@ private:
 	[[nodiscard]] bool prepareDrafts() const;
 	[[nodiscard]] QString draftFile(const QString &peer, int date) const;
 	[[nodiscard]] QString attentionFile(const QString &peer) const;
+	[[nodiscard]] QString statusFile(const Job &job) const;
 	[[nodiscard]] std::optional<Job> createJob(
 		const Target &target,
 		const QString &title,

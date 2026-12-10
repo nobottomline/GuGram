@@ -379,7 +379,9 @@ public:
 	[[nodiscard]] bool skipCloudDraftUpdate(
 		MsgId topicRootId,
 		PeerId monoforumPeerId,
-		TimeId date) const;
+		TimeId date,
+		bool previewOnly = false) const;
+	[[nodiscard]] const Data::Draft *composerCloudDraft() const;
 	[[nodiscard]] bool savingCloudDraft(MsgId topicRootId, PeerId monoforumPeerId) const;
 	void startSavingCloudDraft(MsgId topicRootId, PeerId monoforumPeerId);
 	void finishSavingCloudDraft(
@@ -710,6 +712,7 @@ private:
 	std::unique_ptr<HistoryTranslation> _translation;
 
 	Data::HistoryDrafts _drafts;
+	std::unique_ptr<Data::Draft> _cloudDraftBeforeStatus;
 	base::flat_map<Data::DraftKey, TimeId> _acceptCloudDraftsAfter;
 	base::flat_map<Data::DraftKey, int> _savingCloudDraftRequests;
 	base::flat_map<Data::DraftKey, Data::ForwardDraft> _forwardDrafts;

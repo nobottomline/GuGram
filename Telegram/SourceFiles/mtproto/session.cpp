@@ -16,6 +16,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace MTP {
 namespace details {
+namespace {
+
+std::atomic<uint64> ConnectionGeneration = 0;
+
+} // namespace
+
+SessionData::SessionData(not_null<Session*> creator) : _owner(creator) {
+	advanceConnectionGeneration();
+}
+
+void SessionData::advanceConnectionGeneration() {
+	_connectionGeneration.store(++ConnectionGeneration);
+}
+
+uint64 SessionData::connectionGeneration() const {
+	return _connectionGeneration.load();
+}
 
 SessionOptions::SessionOptions(
 	const QString &systemLangCode,
@@ -82,6 +99,7 @@ void SessionData::queueConnectionStateChange(int newState) {
 }
 
 void SessionData::queueResetDone() {
+	advanceConnectionGeneration();
 	withSession([](not_null<Session*> session) {
 		session->resetDone();
 	});
@@ -414,6 +432,10 @@ int32 Session::getState() const {
 		result = DisconnectedState;
 	}
 	return result;
+}
+
+uint64 Session::connectionGeneration() const {
+	return _data->connectionGeneration();
 }
 
 QString Session::transport() const {

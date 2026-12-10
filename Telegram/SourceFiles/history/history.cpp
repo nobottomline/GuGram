@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/history.h"
 
+#include "export/export_automation.h"
+
 #include "history/view/history_view_element.h"
 #include "history/view/history_view_item_preview.h"
 #include "history/view/history_view_translate_tracker.h"
@@ -316,7 +318,7 @@ void History::createLocalDraftFromCloud(
 		return;
 	} else if (Data::DraftIsNull(draft) || !draft->date) {
 		return;
-	} else if (draft->hasRichMessage()) {
+	} else if (draft->previewOnly || draft->hasRichMessage()) {
 		return;
 	}
 
@@ -364,6 +366,16 @@ void History::setDraft(
 	if (cloudThread) {
 		cloudThread->cloudDraftTextCache().clear();
 	}
+	if (key == Data::DraftKey::Cloud(0, 0)) {
+		if (draft && draft->previewOnly) {
+			const auto i = _drafts.find(key);
+			if (i != _drafts.end() && i->second && !i->second->previewOnly) {
+				_cloudDraftBeforeStatus = std::move(i->second);
+			}
+		} else {
+			_cloudDraftBeforeStatus.reset();
+		}
+	}
 	if (draft) {
 		_drafts[key] = std::move(draft);
 	} else if (_drafts.remove(key) && cloudThread) {
@@ -387,6 +399,7 @@ void History::clearDraft(Data::DraftKey key) {
 }
 
 void History::clearDrafts() {
+	_cloudDraftBeforeStatus.reset();
 	for (auto &[key, draft] : base::take(_drafts)) {
 		const auto cloudThread = key.isCloud()
 			? threadFor(key.topicRootId(), key.monoforumPeerId())
@@ -416,7 +429,7 @@ Data::Draft *History::createCloudDraft(
 	} else {
 		auto existing = cloudDraft(topicRootId, monoforumPeerId);
 		const auto suggestAllowed = suggestDraftAllowed();
-		if (!existing) {
+		if (!existing || existing->previewOnly) {
 			setCloudDraft(CloneDraftForThread(
 				*fromDraft,
 				topicRootId,
@@ -450,8 +463,9 @@ Data::Draft *History::createCloudDraft(
 bool History::skipCloudDraftUpdate(
 		MsgId topicRootId,
 		PeerId monoforumPeerId,
-		TimeId date) const {
-	if (Iv::Editor::IsComposeBoxOpen(
+		TimeId date,
+		bool previewOnly) const {
+	if (!previewOnly && Iv::Editor::IsComposeBoxOpen(
 			&session(),
 			peer->id,
 			topicRootId,
@@ -462,6 +476,11 @@ bool History::skipCloudDraftUpdate(
 	const auto i = _acceptCloudDraftsAfter.find(key);
 	return _savingCloudDraftRequests.contains(key)
 		|| (i != _acceptCloudDraftsAfter.end() && date < i->second);
+}
+
+const Data::Draft *History::composerCloudDraft() const {
+	const auto draft = cloudDraft(0, 0);
+	return (draft && draft->previewOnly) ? _cloudDraftBeforeStatus.get() : draft;
 }
 
 bool History::savingCloudDraft(MsgId topicRootId, PeerId monoforumPeerId) const {
@@ -493,7 +512,10 @@ void History::finishSavingCloudDraft(
 }
 
 void History::applyCloudDraft(MsgId topicRootId, PeerId monoforumPeerId) {
-	if (!topicRootId && session().supportMode()) {
+	const auto cloud = cloudDraft(topicRootId, monoforumPeerId);
+	if (cloud && cloud->previewOnly) {
+		updateChatListSortPosition();
+	} else if (!topicRootId && session().supportMode()) {
 		updateChatListEntry();
 		session().supportHelper().cloudDraftChanged(this);
 	} else {
@@ -3501,6 +3523,9 @@ void History::applyDialog(
 			MsgId(), // topicRootId
 			PeerId(), // monoforumPeerId
 			draft->c_draftMessage());
+	} else if (const auto automation = session().automation()) {
+		automation->cloudDraftCleared(peer->id, draft && draft->type() == mtpc_draftMessageEmpty
+			? draft->c_draftMessageEmpty().vdate().value_or_empty() : 0);
 	}
 	if (const auto ttl = data.vttl_period()) {
 		peer->setMessagesTTL(ttl->v);

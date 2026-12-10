@@ -240,15 +240,15 @@ void ObserveDraftUpdates(
 			return;
 		}
 		const auto &data = update.c_updateDraftMessage();
-		if (data.vtop_msg_id() || data.vsaved_peer_id()
-			|| data.vdraft().type() != mtpc_draftMessage) {
+		if (data.vtop_msg_id() || data.vsaved_peer_id()) {
 			return;
 		}
-		const auto &draft = data.vdraft().c_draftMessage();
-		automation->cloudDraftChanged(
-			peerFromMTP(data.vpeer()),
-			draft.vdate().v,
-			qs(draft.vmessage()));
+		const auto peer = peerFromMTP(data.vpeer());
+		data.vdraft().match([&](const MTPDdraftMessage &draft) {
+			automation->cloudDraftChanged(peer, draft);
+		}, [&](const MTPDdraftMessageEmpty &draft) {
+			automation->cloudDraftCleared(peer, draft.vdate().value_or_empty());
+		});
 	};
 	const auto observeAll = [&](const MTPVector<MTPUpdate> &list) {
 		for (const auto &update : list.v) {

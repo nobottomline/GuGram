@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/details/mtproto_bound_key_creator.h"
 #include "mtproto/details/mtproto_dcenter.h"
 #include "mtproto/details/mtproto_dump_to_text.h"
+#include "mtproto/details/mtproto_one_shot_request.h"
 #include "mtproto/details/mtproto_rsa_public_key.h"
 #include "mtproto/session.h"
 #include "mtproto/mtproto_response.h"
@@ -393,6 +394,7 @@ bool SessionPrivate::setState(int state, int ifState) {
 	if (_state == state) {
 		return false;
 	}
+	_sessionData->advanceConnectionGeneration();
 	_state = state;
 	if (state < 0) {
 		_retryTimeout = -state;
@@ -712,12 +714,66 @@ void SessionPrivate::tryToSend() {
 		initSize = initSizeInInts * sizeof(mtpPrime);
 	}
 
-	auto needAnyResponse = false;
+	const auto wrapWithLayer = [&](const SerializedRequest &request) {
+		const auto size = tl::count_length(request) >> 2;
+		auto result = SerializedRequest::Prepare(size + initSizeInInts);
+		memcpy(result->data(), request->constData(), 7 * sizeof(mtpPrime));
+		result->push_back(mtpc_invokeWithLayer);
+		result->push_back(kCurrentLayer);
+		initWrapper.write<mtpBuffer>(*result);
+		result->resize(result->size() + size);
+		memcpy(result->data() + result->size() - size, request->constData() + 8,
+			size * sizeof(mtpPrime));
+		return result;
+	};
+
+	// Preserve queue order but keep one-shot writes out of containers so
+	// an expired write cannot discard any unrelated RPCs or service messages.
+	auto oneShotRequest = SerializedRequest();
 	auto someSkipped = false;
+	const auto finishSending = gsl::finally([&] {
+		if (someSkipped) {
+			InvokeQueued(this, [=] { tryToSend(); });
+		}
+		if (!oneShotRequest) {
+			return;
+		}
+		auto &request = oneShotRequest;
+		const auto &oneShot = request->oneShot;
+		if (!_connection || getState() != ConnectedState) {
+			oneShot->drop();
+			return;
+		}
+		oneShot->expire(ReadSuspendAwareTime());
+		if (oneShot->outcome() != OneShotRequest::Outcome::Queued) {
+			return;
+		}
+		Assert(!request->after && !request.getMsgId() && request.needAck());
+		const auto messagesCounter = _messagesCounter;
+		const auto msgId = prepareToSend(
+			request,
+			base::unixtime::mtproto_msg_id(),
+			false);
+		auto packet = (needsLayer && request->needsLayer)
+			? wrapWithLayer(request)
+			: request;
+		if (sendSecureRequest(std::move(packet), true, oneShot.get())) {
+			request->lastSentTime = crl::now();
+			QWriteLocker lock(_sessionData->haveSentMutex());
+			_sessionData->haveSentMap().emplace(msgId, std::move(request));
+			if (!_checkSentRequestsTimer.isActive()) {
+				_checkSentRequestsTimer.callOnce(kCheckSentRequestTimeout);
+			}
+		} else {
+			_messagesCounter = messagesCounter;
+			oneShot->drop();
+		}
+	});
+
+	auto needAnyResponse = false;
 	SerializedRequest toSendRequest;
 	{
 		QWriteLocker locker1(_sessionData->toSendMutex());
-
 		auto scheduleCheckSentRequests = false;
 
 		auto toSendDummy = base::flat_map<mtpRequestId, SerializedRequest>();
@@ -728,9 +784,19 @@ void SessionPrivate::tryToSend() {
 			locker1.unlock();
 		}
 
-		auto totalSending = int(toSend.size());
 		auto sendingFrom = begin(toSend);
-		auto sendingTill = end(toSend);
+		auto sendingTill = std::find_if(sendingFrom, end(toSend), [](const auto &entry) {
+			return entry.second->oneShot != nullptr;
+		});
+		if (sendingTill != end(toSend)) {
+			if (sendingFrom == sendingTill) {
+				oneShotRequest = std::move(sendingFrom->second);
+				toSend.erase(sendingFrom);
+				sendingFrom = sendingTill = begin(toSend);
+			}
+			someSkipped = (sendingTill != end(toSend));
+		}
+		auto totalSending = int(sendingTill - sendingFrom);
 		auto combinedLength = 0;
 		for (auto i = sendingFrom; i != sendingTill; ++i) {
 			combinedLength += i->second->size();
@@ -817,16 +883,7 @@ void SessionPrivate::tryToSend() {
 						toSendRequest = std::move(wrappedRequest);
 					}
 					if (wrapLayer) {
-						const auto noWrapSize = (tl::count_length(toSendRequest) >> 2);
-						const auto toSendSize = noWrapSize + initSizeInInts;
-						auto wrappedRequest = SerializedRequest::Prepare(toSendSize);
-						memcpy(wrappedRequest->data(), toSendRequest->constData(), 7 * sizeof(mtpPrime)); // all except length
-						wrappedRequest->push_back(mtpc_invokeWithLayer);
-						wrappedRequest->push_back(kCurrentLayer);
-						initWrapper.write<mtpBuffer>(*wrappedRequest);
-						wrappedRequest->resize(wrappedRequest->size() + noWrapSize);
-						memcpy(wrappedRequest->data() + wrappedRequest->size() - noWrapSize, toSendRequest->constData() + 8, noWrapSize * sizeof(mtpPrime));
-						toSendRequest = std::move(wrappedRequest);
+						toSendRequest = wrapWithLayer(toSendRequest);
 					}
 
 					needAnyResponse = true;
@@ -988,11 +1045,6 @@ void SessionPrivate::tryToSend() {
 		}
 	}
 	sendSecureRequest(std::move(toSendRequest), needAnyResponse);
-	if (someSkipped) {
-		InvokeQueued(this, [=] {
-			tryToSend();
-		});
-	}
 }
 
 void SessionPrivate::retryByTimer() {
@@ -2341,6 +2393,9 @@ void SessionPrivate::resend(mtpMsgId msgId, crl::time msCanWait) {
 	auto request = i->second;
 	haveSent.erase(i);
 	lock.unlock();
+	if (request->oneShot) {
+		return;
+	}
 
 	request->lastSentTime = crl::now();
 	request->forceSendInContainer = true;
@@ -2358,8 +2413,20 @@ void SessionPrivate::resendAll() {
 	{
 		auto lock = QWriteLocker(_sessionData->toSendMutex());
 		auto &toSend = _sessionData->toSendMap();
+		// Reconnecting invalidates the snapshot that authorized a one-shot write.
+		for (auto i = toSend.begin(); i != toSend.end();) {
+			if (const auto &oneShot = i->second->oneShot) {
+				oneShot->drop();
+				i = toSend.erase(i);
+			} else {
+				++i;
+			}
+		}
 		const auto now = crl::now();
 		for (auto &[msgId, request] : haveSent) {
+			if (request->oneShot) {
+				continue;
+			}
 			const auto requestId = request->requestId;
 			request->lastSentTime = now;
 			request->forceSendInContainer = true;
@@ -2712,7 +2779,8 @@ void SessionPrivate::destroyTemporaryKey() {
 
 bool SessionPrivate::sendSecureRequest(
 		SerializedRequest &&request,
-		bool needAnyResponse) {
+		bool needAnyResponse,
+		OneShotRequest *oneShot) {
 	request.addPadding(false);
 
 	uint32 fullSize = request->size();
@@ -2758,6 +2826,11 @@ bool SessionPrivate::sendSecureRequest(
 
 	DEBUG_LOG(("MTP Info: sending request, size: %1, num: %2, time: %3").arg(fullSize + 6).arg((*request)[4]).arg((*request)[5]));
 
+	if (oneShot && !oneShot->tryHandOff(
+		ReadSuspendAwareTime(),
+		_sessionData->connectionGeneration())) {
+		return false;
+	}
 	_connection->setSentEncryptedWithKeyId(_keyId);
 	_connection->sendData(std::move(packet));
 

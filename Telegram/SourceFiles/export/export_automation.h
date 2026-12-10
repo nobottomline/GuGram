@@ -16,7 +16,9 @@ public:
 	~Automation();
 
 	void accountUpdateGap();
-	void cloudDraftChanged(PeerId peer, int date, QString text);
+	[[nodiscard]] static bool IsStatusDraft(const MTPDdraftMessage &draft);
+	void cloudDraftCleared(PeerId peer, int date);
+	void cloudDraftChanged(PeerId peer, const MTPDdraftMessage &draft);
 	void cloudDraftSkipped(PeerId peer);
 
 private:

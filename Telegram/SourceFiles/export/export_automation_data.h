@@ -27,6 +27,36 @@ struct Target {
 
 enum class GroupDeletion { None, Left, HistoryDeleted };
 
+struct DraftVersion {
+	QString text;
+	int date = 0;
+	QByteArray fieldsHash;
+	bool operator==(const DraftVersion &) const = default;
+};
+
+struct DraftContent {
+	QString text;
+	QByteArray entities;
+	QByteArray reply;
+	QByteArray media;
+	bool noWebpage = false;
+	bool invertMedia = false;
+	std::optional<qint64> effect;
+	QByteArray suggestedPost;
+	QByteArray richMessage;
+	bool operator==(const DraftContent &) const = default;
+};
+
+struct DraftSnapshot {
+	DraftContent content;
+	int date = 0;
+	[[nodiscard]] bool empty() const;
+	[[nodiscard]] DraftVersion version() const;
+};
+
+[[nodiscard]] std::optional<DraftVersion> ParseDraftVersion(const QJsonObject &json);
+[[nodiscard]] QJsonObject SerializeDraftVersion(const DraftVersion &draft);
+
 struct Job {
 	Target target;
 	QString folder;
@@ -40,10 +70,72 @@ struct Job {
 	QString confirm;
 	bool partialHistory = false;
 	int rescanRestarts = 0;
+	std::optional<DraftVersion> acceptedDraft;
+	bool statusClosed = false;
 
 	[[nodiscard]] QString name() const;
 	[[nodiscard]] QString run() const;
 };
+
+struct StatusDraftReadContext {
+	qint64 now = 0;
+	qint64 suspended = 0;
+	quint64 pauseGeneration = 0;
+	quint64 connectionGeneration = 0;
+};
+
+class StatusDraftPermission {
+public:
+	void start(StatusDraftReadContext context);
+	void invalidate();
+	void observe(int date, int floor);
+	[[nodiscard]] qint64 remaining(StatusDraftReadContext context) const;
+
+private:
+	std::optional<StatusDraftReadContext> _start;
+};
+
+inline constexpr auto kStatusDraftReadLimit = qint64(5'000);
+inline constexpr auto kStatusDraftSaveLimit = qint64(30'000);
+inline constexpr auto kStatusDraftInterval = qint64(30'000);
+
+struct StatusDraftRecord {
+	std::optional<DraftVersion> last;
+	bool stopped = false;
+	bool operator==(const StatusDraftRecord &) const = default;
+};
+
+enum class StatusDraftAction { Stop, Wait, Write };
+
+[[nodiscard]] bool ClosesStatusDrafts(State state);
+[[nodiscard]] bool StatusDraftEligible(const Job &job);
+[[nodiscard]] bool IsStatusDraftText(const QString &text);
+[[nodiscard]] bool IsStatusDraft(const DraftSnapshot &draft);
+
+[[nodiscard]] bool OwnsDraft(
+	const Job &job,
+	const StatusDraftRecord &record,
+	const DraftVersion &current);
+[[nodiscard]] StatusDraftAction CheckStatusDraft(
+	const Job &job,
+	const StatusDraftRecord &record,
+	const std::optional<DraftSnapshot> &current,
+	const QString &text,
+	qint64 now,
+	qint64 nextWrite,
+	bool localInputUnsynced = false);
+[[nodiscard]] std::optional<DraftVersion> ConfirmStatusDraft(
+	bool saved,
+	const DraftContent &sent,
+	const std::optional<DraftSnapshot> &readback);
+[[nodiscard]] QString StatusDraftText(
+	const Job &job,
+	const VideoFiles::Manifest &manifest = {},
+	const QJsonObject &progress = {});
+[[nodiscard]] std::optional<StatusDraftRecord> ParseStatusDraft(
+	const QJsonObject &json, const Job &job);
+[[nodiscard]] QJsonObject SerializeStatusDraft(
+	const StatusDraftRecord &record, const Job &job);
 
 [[nodiscard]] bool WaitingForArchive(const QMap<QString, Job> &jobs, const QString &peer);
 

@@ -21,6 +21,7 @@ namespace {
 
 constexpr auto kPrivateFile = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
 constexpr auto kPrivateDir = kPrivateFile | QFileDevice::ExeOwner;
+constexpr auto kJobRecordBytes = 64 * 1024;
 
 QString ConfigPath() {
 	return QDir::home().filePath(u".config/gugram/automation.json"_s);
@@ -82,7 +83,7 @@ RequestRead ReadRequest(const QString &path, const QString &name) {
 }
 
 qint64 ReceiptStamp(const QString &file, const Target &target) {
-	const auto job = ParseJob(Read(file, 8192));
+	const auto job = ParseJob(Read(file, kJobRecordBytes));
 	return job && job->target.account == target.account && job->target.peer == target.peer
 		? job->acceptedAt : 0;
 }
@@ -150,7 +151,7 @@ QString Store::attentionFile(const QString &peer) const {
 
 std::optional<Job> Store::currentJob(const QString &peer) const {
 	const auto read = [&](const QString &file) -> std::optional<Job> {
-		const auto job = ParseJob(Read(file, 8192));
+		const auto job = ParseJob(Read(file, kJobRecordBytes));
 		return job && job->target.account == _account && job->target.peer == peer
 			? job : std::nullopt;
 	};
@@ -213,7 +214,7 @@ bool Store::recoverCommand(const QString &peer) const {
 	if (!info.exists() && !info.isSymLink()) {
 		return true;
 	}
-	const auto transaction = Read(file, 8192);
+	const auto transaction = Read(file, kJobRecordBytes);
 	auto job = ParseJob(transaction.value(u"job"_s).toObject());
 	const auto token = transaction.value(u"token"_s).toString();
 	if (transaction.value(u"schema"_s) != 1 || !job || token.isEmpty()
@@ -238,7 +239,7 @@ bool Store::recoverCommand(const QString &peer) const {
 		job = current;
 	}
 	const auto local = attentionFile(peer);
-	if (const auto fallback = ParseJob(Read(local, 8192)); fallback
+	if (const auto fallback = ParseJob(Read(local, kJobRecordBytes)); fallback
 		&& fallback->acceptedAt < job->acceptedAt && !QFile::remove(local)) {
 		return false;
 	}
@@ -253,6 +254,7 @@ bool Store::quarantineCommand(const QString &peer, const QString &file) const {
 			return false;
 		}
 	}
+	job->statusClosed = job->statusClosed || ClosesStatusDrafts(job->state);
 	job->state = State::Attention;
 	job->detail = u"Повреждён журнал приёма команды. Отправьте команду заново"_s;
 	job->updatedAt = std::max(job->updatedAt, QDateTime::currentMSecsSinceEpoch());
@@ -296,7 +298,8 @@ CommandAcceptance Store::accept(
 		const Target &target,
 		const QString &title,
 		const QString &origin,
-		const QString &token) const {
+		const QString &token,
+		std::optional<DraftVersion> draft) const {
 	if (target.account != _account || !ValidId(target.peer) || !recoverCommand(target.peer)) {
 		return {};
 	}
@@ -308,6 +311,7 @@ CommandAcceptance Store::accept(
 	if (!job) {
 		return {};
 	}
+	job->acceptedDraft = std::move(draft);
 	const auto usableJobFile = validateDestination(*job);
 	const auto transaction = QJsonObject{
 		{ u"schema"_s, 1 },
@@ -318,7 +322,7 @@ CommandAcceptance Store::accept(
 	if (!Write(pendingFile(target.peer), transaction) || !recoverCommand(target.peer)) {
 		return {};
 	}
-	return { true, ParseJob(Read(receipt, 8192)) };
+	return { true, ParseJob(Read(receipt, kJobRecordBytes)) };
 }
 
 CommandAcceptance Store::acceptRequest(
@@ -332,9 +336,20 @@ QString Store::draftFile(const QString &peer, int date) const {
 	return record(u"drafts/"_s + peer + '_' + QString::number(date) + u".json"_s);
 }
 
-bool Store::queueDraft(const QString &peer, int date) const {
-	return ValidId(peer) && date > 0 && prepareDrafts()
-		&& Write(draftFile(peer, date), { { u"schema"_s, 1 } });
+bool Store::queueDraft(const QString &peer, const DraftVersion &draft) const {
+	if (!ValidId(peer) || draft.date <= 0 || !IsCommand(draft.text) || !prepareDrafts()) {
+		return false;
+	}
+	const auto file = draftFile(peer, draft.date);
+	const auto existing = Read(file, kJobRecordBytes);
+	// Acceptance is per server date. Preserve the exact first observation.
+	if (existing.value(u"schema"_s) == 1
+		&& (!existing.contains(u"text"_s) || IsCommand(existing.value(u"text"_s).toString()))) {
+		return true;
+	}
+	auto json = SerializeDraftVersion(draft);
+	json.insert(u"schema"_s, 1);
+	return Write(file, json);
 }
 
 QVector<std::pair<QString, int>> Store::pendingDrafts() const {
@@ -348,8 +363,10 @@ QVector<std::pair<QString, int>> Store::pendingDrafts() const {
 		const auto peer = name.left(separator);
 		const auto date = name.chopped(5).mid(separator + 1).toInt();
 		const auto file = dir.filePath(name);
+		const auto json = Read(file, kJobRecordBytes);
 		if (ValidId(peer) && date > 0 && file == draftFile(peer, date)
-			&& Read(file, 8192) == QJsonObject{ { u"schema"_s, 1 } }) {
+			&& json.value(u"schema"_s) == 1
+			&& (!json.contains(u"text"_s) || IsCommand(json.value(u"text"_s).toString()))) {
 			result.push_back({ peer, date });
 		}
 	}
@@ -363,8 +380,13 @@ CommandAcceptance Store::acceptDraft(
 	if (date <= 0 || !ValidId(peer)) {
 		return {};
 	}
+	auto json = Read(draftFile(peer, date), kJobRecordBytes);
+	json.insert(u"date"_s, date);
+	const auto draft = ParseDraftVersion(json);
 	auto result = accept({ _account, peer }, title, u"draft"_s,
-		u"draft/"_s + peer + '/' + QString::number(date));
+		u"draft/"_s + peer + '/' + QString::number(date),
+		(json.value(u"schema"_s) == 1 && draft && IsCommand(draft->text))
+			? draft : std::nullopt);
 	if (result.handled) {
 		const auto file = QFileInfo(draftFile(peer, date));
 		result.handled = (!file.exists() && !file.isSymLink()) || QFile::remove(file.filePath());
@@ -441,21 +463,24 @@ std::optional<Job> Store::createJob(
 
 bool Store::update(const Job &job) const {
 	const auto file = jobFile(job);
-	const auto current = ParseJob(Read(file, 8192));
+	const auto current = ParseJob(Read(file, kJobRecordBytes));
 	if (!current || job.acceptedAt != current->acceptedAt
 		|| job.groupDeletion != current->groupDeletion
 		|| (current->groupDeletion == GroupDeletion::HistoryDeleted && job.state != State::Done)
 		|| !CanTransition(current->state, job.state)) {
 		return false;
 	}
-	const auto serialized = Serialize(job);
+	auto updated = job;
+	updated.statusClosed = job.statusClosed || current->statusClosed
+		|| ClosesStatusDrafts(current->state) || ClosesStatusDrafts(job.state);
+	const auto serialized = Serialize(updated);
 	return Write(file, serialized)
 		|| (job.state == State::Attention && Write(attentionFile(job.target.peer), serialized));
 }
 
 bool Store::requestDeletionConfirmation(const Job &job, const QString &nonce) const {
 	const auto file = jobFile(job);
-	auto current = ParseJob(Read(file, 8192));
+	auto current = ParseJob(Read(file, kJobRecordBytes));
 	if (!current || current->run() != job.run() || current->state != State::Deleting
 		|| current->groupDeletion != job.groupDeletion
 		|| current->confirm != job.confirm || nonce.isEmpty() || nonce == job.confirm) {
@@ -496,7 +521,7 @@ bool Store::deletionStillArmed(const Job &job, int maxId) const {
 
 bool Store::confirmGroupDeletion(const Job &job, int maxId, GroupDeletion phase) const {
 	const auto file = jobFile(job);
-	auto current = ParseJob(Read(file, 8192));
+	auto current = ParseJob(Read(file, kJobRecordBytes));
 	if (!current || current->run() != job.run() || current->state != State::Deleting
 		|| phase == GroupDeletion::None) {
 		return false;
@@ -517,7 +542,7 @@ bool Store::confirmGroupDeletion(const Job &job, int maxId, GroupDeletion phase)
 
 bool Store::confirmPartialDeletion(const Job &job, int maxId) const {
 	const auto file = jobFile(job);
-	auto current = ParseJob(Read(file, 8192));
+	auto current = ParseJob(Read(file, kJobRecordBytes));
 	if (!current || current->run() != job.run() || current->state != State::Deleting
 		|| current->deleteMaxId != maxId || current->confirm != job.confirm) {
 		return false;
@@ -559,6 +584,45 @@ bool Store::acknowledge(const QString &file, bool reject) const {
 
 std::optional<Verdict> Store::verdict(const Job &job) const {
 	return ParseVerdict(QJsonDocument::fromJson(verdictBytes(job)).object());
+}
+
+QString Store::statusText(const Job &job) const {
+	if (job.state == State::Attention) {
+		return StatusDraftText(job);
+	}
+	auto manifest = VideoFiles::Manifest{ job.target.account, job.target.peer };
+	const auto directory = folder(job);
+	if (QFileInfo(directory).isSymLink() || !VideoFiles::Read(directory, manifest).isEmpty()
+		|| !manifest.telegramDownloadsOnly) {
+		manifest = {};
+	}
+	return StatusDraftText(job, manifest,
+		Read(path(u"progress/"_s + job.name() + u".json"_s), 8192));
+}
+
+QString Store::statusFile(const Job &job) const {
+	return record(u"status/"_s + job.target.peer + u".json"_s);
+}
+
+StatusDraftRecord Store::statusDraft(const Job &job) const {
+	const auto file = QFileInfo(statusFile(job));
+	if (!file.exists() && !file.isSymLink()) {
+		return {};
+	}
+	const auto json = Read(file.filePath(), kJobRecordBytes);
+	const auto run = json.value(u"run"_s).toString();
+	const auto prefix = job.name() + '@';
+	if (json.value(u"schema"_s) == 1 && run.startsWith(prefix) && run != job.run()
+		&& ValidId(run.mid(prefix.size()))
+		&& run.mid(prefix.size()).toULongLong() < quint64(job.acceptedAt)) {
+		return {};
+	}
+	return ParseStatusDraft(json, job).value_or(StatusDraftRecord{ .stopped = true });
+}
+
+bool Store::saveStatusDraft(const Job &job, const StatusDraftRecord &state) const {
+	return PrivateDir(record(u"status"_s))
+		&& Write(statusFile(job), SerializeStatusDraft(state, job));
 }
 
 QByteArray Store::verdictBytes(const Job &job, qint64 limit) const {

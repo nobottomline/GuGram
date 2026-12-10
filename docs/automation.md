@@ -20,15 +20,16 @@ Signing out stops only that account's work. Jobs on disk can resume when the
 account signs in again.
 
 With automation enabled, the normal desktop composer saves drafts only on
-this Mac. This client does not save or clear cloud drafts, even when sending
-a message. Leave command drafts on another synced Telegram client, or use
-Saved Messages on this Mac. Disabling automation restores normal draft sync.
+this Mac, even when sending a message. The only cloud writes are the guarded
+status drafts described below. Leave command drafts on another synced Telegram
+client, or use Saved Messages on this Mac. Disabling automation restores normal
+draft sync.
 
 ## Starting a job
 
 - **Draft**: leave `$r2` in the chat without sending it. GuGram accepts
-  a chat-level draft once per peer and Telegram server date, and leaves it in
-  place. GuGram atomically records the observation before returning from the
+  a chat-level draft once per peer and Telegram server date, without clearing
+  it. GuGram atomically records the observation before returning from the
   draft handler, even if that chat's previous deletion is still in flight. The new run waits for that
   outcome to be reconciled and, if the previous run completed, for the ingest service to
   archive it. Topic and monoforum drafts are ignored.
@@ -68,9 +69,8 @@ entire trimmed text. Every command means export, upload, then delete. There
 is no mode or submission order to reconcile. An unseen draft date, a new
 reply ID or a new request file starts a fresh run. If GuGram restarts
 between accepting a request and removing its file, it acknowledges the
-same file without starting a second run. GuGram never clears or writes
-cloud drafts. To retry, leave a new draft, send a new reply or submit a new
-request.
+same file without starting a second run. GuGram never clears command drafts
+directly. To retry, leave a new draft, send a new reply or submit a new request.
 
 Automated jobs download directly from Telegram into their own folder. They
 never use cached files, manual exports, or files from another job's folder.
@@ -97,6 +97,58 @@ the grace period expires, the deletion job resumes its normal checks. GuGram
 leaves the request queued and still requires a fresh, covering confirmation.
 Automated jobs appear in the export queue and badge without opening a picker
 or a queue window. Manual jobs remain independent.
+
+## Status on the phone
+
+GuGram can show `⏳ r2: скачано 3 из 12 · в облаке 1 из 12` in the
+chat's cloud draft. The downloaded count and total come from GuGram's own
+manifest. The total has a `+` suffix until scanning finishes.
+`progress/<account>_<peer>.json` supplies the verified count for the current
+run. A missing report or one for a different run counts as zero. The
+displayed cloud count never exceeds the downloaded count. If the run needs
+attention before deletion, GuGram shows `⚠ r2: <reason>` instead. These are
+drafts, never sent messages or commands.
+
+Immediately before every write, GuGram reads the draft directly from Telegram
+and compares the full snapshot, including text, entities, reply, media,
+both web-preview flags, message effect, suggested post, rich content and
+server date. Only an empty draft, the exact accepted command or the last
+status confirmed for this run can be replaced. An empty draft also works
+for runs started in Saved Messages or by the CLI. Any other draft stops
+status updates for the run. An identical command typed again in the same
+second can be indistinguishable from the one already accepted. One five-second
+monotonic deadline covers the read, queued update processing and the handoff
+to MTProto. A pause, system sleep, reconnect or later draft observation for
+that chat invalidates the read before handoff. MTProto checks a sleep-aware
+clock again immediately before handing the one-shot request to the transport.
+An expired or invalidated request that has not reached the transport is
+dropped without a server read.
+
+GuGram recognizes its plain status format as preview-only when Telegram sends
+it back in dialogs or updates, including after a restart. It updates the
+cloud snapshot and the chat-list preview without changing the local editor,
+its cursor or its unsynced input. The status format is reserved for these
+previews, not proof that the automation may overwrite a draft.
+
+Telegram's save call returns only a boolean. After a successful response,
+GuGram reads the draft back and records its server date only if the full
+content matches what it sent. A refusal, timeout, missing readback or
+mismatch stops status updates for the run. Export progress and attention
+details remain in the queue. The run-scoped record under
+`gugram/<account>/status/` stores only confirmed ownership and whether
+status updates have stopped. An interrupted save is not replayed or
+reconciled after restart, and an unconfirmed draft does not grant ownership.
+
+GuGram writes only when the status text changes, at least 30 seconds apart
+per chat across runs. Before dispatch, GuGram skips chats with unsynced input
+in the desktop composer. The read and write are separate Telegram requests, so
+there is still a narrow window in which an edit from another device can be
+overwritten. Status writes stop before the run starts its final rescan, even
+if it later needs attention or returns to export. GuGram drops queued status
+writes at that point. Neither deletion nor command intake waits for a status
+write or its readback. A status write already transmitted when deletion
+starts can still land afterwards, leaving an empty chat with a `⏳ r2` draft.
+The owner can remove that draft. No data is lost.
 
 ## Files and deletion
 
@@ -303,6 +355,7 @@ attention with a reason specific to the operation.
 | Rights or membership check, final history head, final account state | Independent 60-second request deadlines and three attempts for each check. A check that has failed also has a ten-minute ceiling across backoff. A successful history check does not reset the account-state budget. |
 | Account and channel differences | Ten minutes of continuous lack of readiness per job. GuGram schedules at most three synchronization nudges per continuous wait. The underlying Telegram update and difference requests are shared with the client and are not cancelled on automation timeout. |
 | Cloud drafts | GetAllDrafts and targeted peer-dialog rereads get 60 seconds per request. Discovery pauses for ten minutes or the longer flood delay after three failures, then starts a fresh observation cycle. Targeted rereads retry at most three times per observed revision. A deletion job waits at most ten minutes for draft readiness. |
+| Status drafts | Five seconds from the preflight read to dispatch. A queued write gets at most one second of the remaining budget. The save has 30 seconds for its response. A successful response gets one readback with an eight-second limit. These waits affect only status updates, never deletion or command intake. |
 | Saved Messages | The initial history head, history pages, replied-message batches, and context lookups get 60 seconds per request. The initial head request retries after 15 seconds or the longer flood delay until it succeeds. After three failures, history discovery and context lookup pause for ten minutes or the longer flood delay before trying again. A deletion job waits at most ten minutes for Saved Messages readiness, including unresolved commands for that chat. |
 | Ready CLI request for a deleting chat | 60 seconds from when a request first blocks the run. Retries and backoff do not renew the deadline. The request stays in the intake queue if it has not been accepted. |
 | Export start, scan slots, download slots, required document | Ten minutes of continuous blocking for each wait. Download slots and document locks share one clock so a change in what is blocking the download cannot restart it. Waiting for a slot never cancels its owner. |
@@ -329,13 +382,14 @@ An attention job shows its reason in GuGram's export queue and, when the job
 file is writable, in the job record used by the ingest service. While automation is enabled,
 GuGram retries failed attention writes every ten seconds, without resuming
 deletion for that run. It accepts new commands for the chat once the state is
-saved. Automation never writes a cloud draft or sends a chat
-message. GuGram emits no automation logs containing chat names, paths,
+saved. Automation sends no chat messages. GuGram emits no automation logs containing chat names, paths,
 message text or identifiers.
 
 Command identity, request validation and recovery, Saved Messages reply
-matching and sync, draft recovery, command rotation and CLI grace, shared job
-deadlines, retry budgets, scan and download deadlines, incomplete channel
+matching and sync, draft recovery, status draft deadlines and readback,
+isolation of status writes from command intake and deletion, command rotation
+and CLI grace, shared job deadlines, retry budgets, scan and download
+deadlines, incomplete channel
 differences, closed paid previews, quiz-result completeness, coverage, final verdict
 rereads, deletion confirmation and reconciliation, reserved
 destinations and corrupt journal recovery have standalone tests in

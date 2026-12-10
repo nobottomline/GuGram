@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/mtp_instance.h"
 
 #include "mtproto/details/mtproto_dcenter.h"
+#include "mtproto/details/mtproto_one_shot_request.h"
 #include "mtproto/details/mtproto_rsa_public_key.h"
 #include "mtproto/special_config_request.h"
 #include "mtproto/session.h"
@@ -106,6 +107,7 @@ public:
 	void restart();
 	void restart(ShiftedDcId shiftedDcId);
 	[[nodiscard]] int32 dcstate(ShiftedDcId shiftedDcId = 0);
+	[[nodiscard]] uint64 connectionGeneration() const;
 	[[nodiscard]] QString dctransport(ShiftedDcId shiftedDcId = 0);
 	void ping();
 	void cancel(mtpRequestId requestId);
@@ -637,6 +639,10 @@ int32 Instance::Private::dcstate(ShiftedDcId shiftedDcId) {
 	return DisconnectedState;
 }
 
+uint64 Instance::Private::connectionGeneration() const {
+	return _mainSession ? _mainSession->connectionGeneration() : 0;
+}
+
 QString Instance::Private::dctransport(ShiftedDcId shiftedDcId) {
 	if (!shiftedDcId) {
 		Assert(_mainSession != nullptr);
@@ -667,7 +673,15 @@ void Instance::Private::cancel(mtpRequestId requestId) {
 		QWriteLocker locker(&_requestMapLock);
 		auto it = _requestMap.find(requestId);
 		if (it != _requestMap.end()) {
-			msgId = *(mtpMsgId*)(it->second->constData() + 4);
+			if (const auto &oneShot = it->second->oneShot) {
+				oneShot->drop();
+				// A packet still being prepared has no sent message to cancel.
+				if (oneShot->outcome() == OneShotRequest::Outcome::HandedOff) {
+					msgId = it->second.getMsgId();
+				}
+			} else {
+				msgId = it->second.getMsgId();
+			}
 			_requestMap.erase(it);
 		}
 	}
@@ -1233,7 +1247,8 @@ bool Instance::Private::rpcErrorOccured(
 		}
 	}
 
-	if (onErrorDefault(error, response)) {
+	const auto request = getRequest(response.requestId);
+	if ((!request || !request->oneShot) && onErrorDefault(error, response)) {
 		return false;
 	}
 	LOG(("RPC Error: request %1 got fail with code %2, error %3%4").arg(
@@ -1961,6 +1976,10 @@ void Instance::restart() {
 
 void Instance::restart(ShiftedDcId shiftedDcId) {
 	_private->restart(shiftedDcId);
+}
+
+uint64 Instance::connectionGeneration() const {
+	return _private->connectionGeneration();
 }
 
 int32 Instance::dcstate(ShiftedDcId shiftedDcId) {

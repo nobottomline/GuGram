@@ -14,6 +14,7 @@ namespace MTP {
 namespace details {
 
 [[nodiscard]] bool paused();
+[[nodiscard]] uint64 pauseGeneration();
 void pause();
 void unpause();
 [[nodiscard]] rpl::producer<> unpaused();

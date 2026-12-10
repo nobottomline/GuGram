@@ -16,6 +16,7 @@ namespace details {
 namespace {
 
 int PauseLevel = 0;
+uint64 PauseGeneration = 0;
 rpl::event_stream<> Unpaused;
 
 } // namespace
@@ -24,7 +25,12 @@ bool paused() {
 	return PauseLevel > 0;
 }
 
+uint64 pauseGeneration() {
+	return PauseGeneration;
+}
+
 void pause() {
+	++PauseGeneration;
 	++PauseLevel;
 }
 

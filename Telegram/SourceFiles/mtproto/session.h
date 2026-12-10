@@ -14,6 +14,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtCore/QTimer>
 
+#include <atomic>
+
 namespace MTP {
 
 class Instance;
@@ -55,8 +57,9 @@ struct SessionOptions {
 class Session;
 class SessionData final {
 public:
-	explicit SessionData(not_null<Session*> creator) : _owner(creator) {
-	}
+	explicit SessionData(not_null<Session*> creator);
+	void advanceConnectionGeneration();
+	[[nodiscard]] uint64 connectionGeneration() const;
 
 	void notifyConnectionInited(const SessionOptions &options);
 	void setOptions(SessionOptions options) {
@@ -113,6 +116,7 @@ private:
 	template <typename Callback>
 	void withSession(Callback &&callback);
 
+	std::atomic<uint64> _connectionGeneration = 0;
 	Session *_owner = nullptr;
 	mutable QMutex _ownerMutex;
 
@@ -175,6 +179,7 @@ public:
 	void cancel(mtpRequestId requestId, mtpMsgId msgId);
 	int requestState(mtpRequestId requestId) const;
 	int getState() const;
+	[[nodiscard]] uint64 connectionGeneration() const;
 	QString transport() const;
 
 	void tryToReceive();

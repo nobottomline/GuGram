@@ -14,6 +14,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace MTP {
 namespace details {
 
+class OneShotRequest;
 class RequestData;
 class SerializedRequest;
 
@@ -89,6 +90,7 @@ public:
 
 	SerializedRequest after;
 	crl::time lastSentTime = 0;
+	std::shared_ptr<OneShotRequest> oneShot;
 	mtpRequestId requestId = 0;
 	bool needsLayer = false;
 	bool forceSendInContainer = false;
