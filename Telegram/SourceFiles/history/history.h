@@ -125,7 +125,10 @@ public:
 		ClearHistory,
 	};
 	void clear(ClearType type, bool markEmpty = false);
-	void clearUpTill(MsgId availableMinId);
+	enum class RetainedItems { Include, Preserve };
+	void clearUpTill(
+		MsgId availableMinId,
+		RetainedItems retained = RetainedItems::Include);
 
 	void applyGroupAdminChanges(const base::flat_set<UserId> &changes);
 

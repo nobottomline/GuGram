@@ -306,13 +306,19 @@ public:
 
 	void clearHistory(not_null<PeerData*> peer, bool revoke);
 	void deleteConversation(not_null<PeerData*> peer, bool revoke);
-	enum class ConversationDeleteStep { GroupLeave, History };
-	enum class ConversationDeleteResult { Done, GroupLeft, MoreHistory, Failed };
+	enum class ConversationDeleteStep { GroupLeave, History, EmptyHistory };
+	enum class ConversationDeleteResult { Done, GroupLeft, MoreHistory, Failed, CoverageChanged };
 	mtpRequestId deleteConversationStep(
 		not_null<PeerData*> peer,
 		ConversationDeleteStep step,
 		int maxId,
+		Fn<bool()> checkBeforeApplyingReply,
 		Fn<void(ConversationDeleteResult, const MTP::Error *)> callback);
+	// Apply local state only after the caller verifies and clears retained items.
+	void applyConversationDeletion(
+		not_null<PeerData*> peer,
+		ConversationDeleteStep step,
+		int maxId);
 	[[nodiscard]] static MTPmessages_DeleteHistory DeleteHistoryRequest(
 		not_null<PeerData*> peer,
 		bool justClear,

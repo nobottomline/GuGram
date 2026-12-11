@@ -196,6 +196,55 @@ void CopyLoaded(
 
 } // namespace
 
+bool ReadCompleteCachedFile(
+		Storage::Cache::Key key,
+		int64 size,
+		const Fn<QByteArray(Storage::Cache::Key)> &read,
+		const Fn<bool(const QByteArray &)> &write) {
+	if (!key || size <= 0 || size > int64(kInSlice) * 0x1FE) {
+		return false;
+	}
+	const auto header = ParseCacheEntry(bytes::make_span(read(key)), 0, size);
+	const auto findPart = [&](const PartsMap &parts, uint32 offset, int64 count) {
+		const auto i = parts.find(offset);
+		return (i != parts.end() && i->second.size() == count) ? &i->second : nullptr;
+	};
+	const auto slices = IsFullInHeader(size) ? 1 : SlicesCount(size);
+	for (auto i = 0; i != slices; ++i) {
+		const auto start = int64(i) * kInSlice;
+		const auto end = (slices == 1) ? size : std::min(start + kInSlice, size);
+		const auto readSlice = [&] {
+			return ParseCacheEntry(
+				bytes::make_span(read({ key.high, key.low + i + 1 })),
+				i + 1,
+				size).parts;
+		};
+		const auto included = (i == 0 && header.included.has_value());
+		auto slice = PartsMap();
+		if (!IsFullInHeader(size)) {
+			slice = included ? *header.included : readSlice();
+		}
+		auto alternate = std::optional<PartsMap>();
+		for (auto offset = start; offset < end; offset += kPartSize) {
+			const auto count = std::min(kPartSize, end - offset);
+			auto part = findPart(slice, offset - start, count);
+			if (!part) {
+				part = findPart(header.parts, offset, count);
+			}
+			if (!part && included) {
+				if (!alternate) {
+					alternate = readSlice();
+				}
+				part = findPart(*alternate, offset, count);
+			}
+			if (!part || !write(*part)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 template <int Size>
 bool Reader::StackIntVector<Size>::add(uint32 value) {
 	using namespace rpl::mappers;

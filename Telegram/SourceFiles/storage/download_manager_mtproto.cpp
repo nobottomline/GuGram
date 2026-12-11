@@ -461,11 +461,11 @@ void DownloadMtprotoTask::refreshFileReferenceFrom(
 	if (const auto v = std::get_if<StorageFileLocation>(&_location.data)) {
 		v->refreshFileReference(updates);
 		if (v->fileReference() == current) {
-			cancelOnFail();
+			cancelOnFileReferenceFailure();
 			return;
 		}
 	} else {
-		cancelOnFail();
+		cancelOnFileReferenceFailure();
 		return;
 	}
 	if (_sentRequests.contains(requestId)) {

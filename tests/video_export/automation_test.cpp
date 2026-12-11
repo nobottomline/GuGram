@@ -1,5 +1,6 @@
 #include "export/export_automation_data.h"
 #include "export/export_automation_disk.h"
+#include "export/export_video_display.h"
 #include "export/export_video_extended_media.h"
 #include "export/export_video_rich.h"
 #include "mtproto/details/mtproto_one_shot_request.h"
@@ -1066,6 +1067,13 @@ void TestBoundedHistoryRecovery() {
 			? std::optional(*first)
 			: std::nullopt;
 	};
+	Check(!EmptyHistoryDeleteBound(true, {}), "no retained IDs cannot authorize empty-history deletion");
+	Check(!EmptyHistoryDeleteBound(true, { 0, -1, qint64(std::numeric_limits<int>::max()) + 1 }),
+		"invalid retained IDs cannot turn into an unbounded request");
+	Check(EmptyHistoryDeleteBound(true, { 19, 7, 38, 0 }) == 38,
+		"only the highest verified retained ID supplies the empty-history request bound");
+	Check(!EmptyHistoryDeleteBound(false, { 19, 7, 38 }),
+		"a group or channel cannot automatically leave an empty history");
 	const auto bound = 20;
 	const auto offset = BoundedHistoryOffset(bound);
 	Check(!getHistory({ 22, 20, 18 }, 0, bound + 1),
@@ -1119,6 +1127,113 @@ void TestFullScan() {
 	PruneUnseen(manifest, { current });
 	Check(stale.exists() && manifest.entries.size() == 1 && Exported(manifest),
 		"drop missing occurrence from the manifest without touching the file");
+
+	auto retained = manifest.entries[current];
+	retained.peer = u"223"_s;
+	retained.name = u"retained.mp4"_s;
+	retained.retained = true;
+	manifest.entries[migrated] = retained;
+	Check(SameOccurrences(manifest, { current, migrated })
+		&& !MissingRetainedOccurrences(manifest, { current, migrated }),
+		"include retained media from a migrated chat in final coverage");
+	manifest.unavailable += MissingRetainedOccurrences(manifest, { current });
+	PruneUnseen(manifest, { current });
+	Check(manifest.entries.contains(migrated) && manifest.unavailable == 1
+		&& !Exported(manifest),
+		"losing retained history on restart blocks deletion without pruning its receipt");
+	manifest.entries.remove(current);
+	manifest.unavailable = MissingRetainedOccurrences(manifest, { migrated });
+	Check(SameOccurrences(manifest, { migrated }) && Exported(manifest),
+		"retained video alone completes a scan when server history contains no videos");
+}
+
+void TestDisplayedVideoCoverage() {
+	namespace Files = Export::VideoFiles;
+	auto manifest = Files::Manifest();
+	const auto serverVideo = u"222:15:7"_s;
+	const auto replacement = u"222:15:8"_s;
+	const auto migrated = u"223:15:8"_s;
+	const auto hash = QString(64, 'a');
+	manifest.entries[serverVideo] = {
+		.peer = u"222"_s, .message = u"15"_s, .document = u"7"_s,
+		.name = u"complete.mp4"_s, .size = 12, .status = u"complete"_s, .sha256 = hash,
+	};
+	auto verdict = Verdict{
+		.status = VerdictStatus::Verified,
+		.videos = { { serverVideo, hash } },
+	};
+	const auto shown = DisplayedVideos{ { serverVideo, 12 } };
+
+	Check(DisplayedVideosCovered(shown, manifest, verdict),
+		"a visible video can be covered by its server-history receipt");
+	Check(DisplayedVideosCovered({}, manifest, verdict),
+		"a verified server occurrence does not have to remain visible");
+	Check(!DisplayedVideosCovered({ { serverVideo, 12 }, { replacement, 20 } }, manifest, verdict),
+		"an unverified video in an updated preview blocks cleanup");
+	Check(!DisplayedVideosCovered({ { replacement, 12 } }, manifest, verdict),
+		"an anchored replacement in the same message cannot reuse the original receipt");
+	Check(!DisplayedVideosCovered({ { serverVideo, 13 } }, manifest, verdict),
+		"the same document ID with a different size blocks cleanup");
+
+	auto local = manifest.entries[serverVideo];
+	local.document = u"8"_s;
+	local.retained = true;
+	manifest.entries[replacement] = local;
+	verdict.videos[replacement] = hash;
+	Check(DisplayedVideosCovered({ { replacement, 12 } }, manifest, verdict),
+		"a locally kept replacement can be covered even without a server occurrence");
+	Check(!DisplayedVideosCovered({ { migrated, 12 } }, manifest, verdict),
+		"the same video and message ID in a migrated source need their own receipt");
+	verdict.videos[serverVideo] = QString(64, 'b');
+	Check(!DisplayedVideosCovered(shown, manifest, verdict),
+		"a displayed attachment needs the verdict's matching hash");
+	verdict.videos.remove(serverVideo);
+	Check(!DisplayedVideosCovered(shown, manifest, verdict),
+		"a displayed attachment without a verdict entry cannot be removed");
+	verdict.status = VerdictStatus::Pending;
+	Check(!DisplayedVideosCovered({}, manifest, verdict),
+		"even empty display coverage requires a verified verdict");
+}
+
+void TestDisplayedRichBlocks() {
+	enum class Kind { Unsupported, Text, Video, File, Album, List };
+	struct Media {
+		Kind kind = Kind::Text;
+		int id = 0;
+	};
+	struct Block;
+	struct ListItem {
+		QList<Block> blocks;
+	};
+	struct Block {
+		Kind kind = Kind::Text;
+		int id = 0;
+		QList<Media> mediaItems;
+		QList<Block> blocks;
+		QList<ListItem> listItems;
+	};
+	const auto blocks = QList<Block>{
+		{ .kind = Kind::Video, .id = 1 },
+		{ .kind = Kind::Album, .mediaItems = { { Kind::Video, 2 }, { Kind::Text, 3 } } },
+		{ .kind = Kind::List, .listItems = { { { { .kind = Kind::Video, .id = 4 } } } } },
+		{ .blocks = { { .kind = Kind::Video }, { .kind = Kind::File, .id = 5 } } },
+		{ .kind = Kind::Unsupported },
+	};
+	auto videos = QList<int>();
+	auto files = QList<int>();
+	auto unidentified = 0;
+	Export::WalkDisplayedRichBlocks(blocks, [&](const auto &attachment, bool expectedVideo) {
+		if (expectedVideo && attachment.id) {
+			videos.push_back(attachment.id);
+		} else if (expectedVideo) {
+			++unidentified;
+		} else if (attachment.kind == Kind::File) {
+			files.push_back(attachment.id);
+		}
+	}, [&] { ++unidentified; });
+	Check(videos == QList<int>({ 1, 2, 4 }) && files == QList<int>({ 5 }),
+		"walk visible videos and files through galleries, lists and nested blocks");
+	Check(unidentified == 2, "unidentified video and unsupported blocks fail closed");
 }
 
 void TestLookup() {
@@ -1887,6 +2002,8 @@ int main(int argc, char *argv[]) {
 	TestBoundedHistoryRecovery();
 	TestChannelScanVersion();
 	TestFullScan();
+	TestDisplayedVideoCoverage();
+	TestDisplayedRichBlocks();
 	TestLookup();
 	TestSavedSyncAndQuiz();
 	TestIndependentWaits();

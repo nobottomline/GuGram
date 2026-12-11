@@ -118,6 +118,7 @@ PRIVATE
     api/api_bot.cpp
     api/api_bot.h
     api/api_channel_difference.h
+    api/api_cloud_draft_updates.h
     api/api_chat_filters.cpp
     api/api_chat_filters.h
     api/api_chat_filters_remove_manager.cpp
@@ -911,6 +912,8 @@ PRIVATE
     export/export_json_file.h
     export/export_video_manager.cpp
     export/export_video_manager.h
+    export/export_video_migration.h
+    export/export_video_display.h
     export/export_video_extended_media.h
     export/export_video_rich.cpp
     export/export_video_rich.h

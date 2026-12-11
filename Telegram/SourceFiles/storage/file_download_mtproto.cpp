@@ -167,6 +167,10 @@ void mtpFileLoader::cancelOnFail() {
 	cancel(FailureReason::OtherFailure);
 }
 
+void mtpFileLoader::cancelOnFileReferenceFailure() {
+	cancel(FailureReason::FileReferenceFailure);
+}
+
 bool mtpFileLoader::setWebFileSizeHook(int64 size) {
 	if (!_fullSize || _fullSize == size) {
 		_fullSize = _loadSize = size;

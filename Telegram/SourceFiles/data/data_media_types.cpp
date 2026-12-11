@@ -372,6 +372,10 @@ bool UpdateExtendedMedia(
 		return changed;
 	}, [&](const MTPDmessageExtendedMedia &data) {
 		media = HistoryItem::CreateMedia(item, data.vmedia());
+		if (!media) {
+			const auto photo = item->history()->owner().photo(base::RandomValue<PhotoId>());
+			media = std::make_unique<MediaPhoto>(item, photo, MediaPhoto::Args());
+		}
 		return true;
 	});
 }
@@ -383,11 +387,11 @@ bool UpdateExtendedMedia(
 	auto changed = false;
 	const auto count = int(media.size());
 	for (auto i = 0; i != count; ++i) {
-		if (i <= invoice.extendedMedia.size()) {
+		if (i == invoice.extendedMedia.size()) {
 			invoice.extendedMedia.emplace_back();
 			changed = true;
 		}
-		UpdateExtendedMedia(invoice.extendedMedia[i], item, media[i]);
+		changed |= UpdateExtendedMedia(invoice.extendedMedia[i], item, media[i]);
 	}
 	if (count < invoice.extendedMedia.size()) {
 		invoice.extendedMedia.resize(count);
@@ -2221,7 +2225,7 @@ MediaInvoice::MediaInvoice(
 	.isTest = data.isTest,
 } {
 	_invoice.extendedMedia.reserve(data.extendedMedia.size());
-	for (auto &item : data.extendedMedia) {
+	for (const auto &item : data.extendedMedia) {
 		_invoice.extendedMedia.push_back(item->clone(parent));
 	}
 	if (HasUnpaidMedia(_invoice)) {

@@ -534,8 +534,18 @@ bool SameOccurrences(const VideoFiles::Manifest &manifest, const QSet<QString> &
 
 void PruneUnseen(VideoFiles::Manifest &manifest, const QSet<QString> &seen) {
 	manifest.entries.removeIf([&](QMap<QString, VideoFiles::Entry>::iterator entry) {
-		return !seen.contains(entry.key());
+		return !entry->retained && !seen.contains(entry.key());
 	});
+}
+
+int MissingRetainedOccurrences(
+		const VideoFiles::Manifest &manifest,
+		const QSet<QString> &seen) {
+	auto result = 0;
+	for (auto i = manifest.entries.cbegin(); i != manifest.entries.cend(); ++i) {
+		result += i->retained && !seen.contains(i.key());
+	}
+	return result;
 }
 
 bool Exported(const VideoFiles::Manifest &manifest) {
@@ -575,6 +585,24 @@ bool Covers(
 		&& std::all_of(manifest.entries.begin(), manifest.entries.end(), [&](const auto &entry) {
 			return verdict.videos.value(VideoFiles::Key(entry)) == entry.sha256;
 		});
+}
+
+bool DisplayedVideosCovered(
+		const DisplayedVideos &current,
+		const VideoFiles::Manifest &manifest,
+		const Verdict &verdict) {
+	if (verdict.status != VerdictStatus::Verified) {
+		return false;
+	}
+	for (auto i = current.cbegin(); i != current.cend(); ++i) {
+		const auto entry = manifest.entries.constFind(i.key());
+		if (entry == manifest.entries.cend() || entry->size != i.value()
+			|| entry->status != u"complete"_s || !ValidSha(entry->sha256)
+			|| verdict.videos.value(i.key()) != entry->sha256) {
+			return false;
+		}
+	}
+	return true;
 }
 
 void DeletionConfirmation::published(QString nonce, qint64 monotonicMs) {
@@ -718,6 +746,21 @@ bool CanTransition(State from, State to) {
 	case State::Done: return false;
 	}
 	return false;
+}
+
+std::optional<int> EmptyHistoryDeleteBound(
+		bool privateDialog,
+		const QVector<qint64> &retainedIds) {
+	if (!privateDialog) {
+		return std::nullopt;
+	}
+	auto result = 0;
+	for (const auto id : retainedIds) {
+		if (id > 0 && id <= std::numeric_limits<int>::max()) {
+			result = std::max(result, int(id));
+		}
+	}
+	return result ? std::optional(result) : std::nullopt;
 }
 
 int BoundedHistoryOffset(int inclusiveMaxId) {

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <string_view>
 #include <vector>
 
 using int32 = std::int32_t;
@@ -30,9 +31,11 @@ enum Constructor {
 	mtpc_messageActionPinMessage,
 	mtpc_updateNewMessage,
 	mtpc_updateNewChannelMessage,
+	mtpc_updateDraftMessage,
 	mtpc_updateShort,
 	mtpc_updates,
 	mtpc_updatesCombined,
+	mtpc_updatesTooLong,
 	mtpc_updates_channelDifferenceEmpty,
 	mtpc_updates_channelDifferenceTooLong,
 	mtpc_updates_channelDifference,
@@ -51,13 +54,28 @@ struct MTPMessage {
 	const MTPMessageAction &vaction() const { return action; }
 };
 
+struct MTPDraftMessage {
+	std::string_view text;
+	uint64 webPageId = 0;
+	std::vector<int> attachments;
+};
+
 struct MTPUpdate {
 	Constructor constructor = mtpc_updateNewMessage;
 	MTPMessage message;
+	MTPDraftMessage draft;
+	int peer = 0;
+	int topic = 0;
+	int savedPeer = 0;
 	Constructor type() const { return constructor; }
 	const MTPUpdate &c_updateNewMessage() const { return *this; }
 	const MTPUpdate &c_updateNewChannelMessage() const { return *this; }
+	const MTPUpdate &c_updateDraftMessage() const { return *this; }
 	const MTPMessage &vmessage() const { return message; }
+	const MTPDraftMessage &vdraft() const { return draft; }
+	int vpeer() const { return peer; }
+	int vtop_msg_id() const { return topic; }
+	int vsaved_peer_id() const { return savedPeer; }
 };
 
 template <typename T>

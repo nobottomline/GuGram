@@ -27,9 +27,18 @@ outside the history snapshot; run the same chat again to include them.
 
 Copy protection bypass is enabled by default.
 Its switch is in the queue window and persists per account. It changes local
-copy/save restrictions. Telegram must still provide the actual file: deleted
-media, expired media, inaccessible history, and locked paid previews cannot be
-recovered by a local UI bypass. The exporter never purchases media.
+copy/save restrictions. It cannot make Telegram return an expired or
+inaccessible file, and the exporter never purchases media.
+
+After checking server history, the exporter also checks the attachments
+GuGram is currently displaying in in-memory messages, including deleted
+messages kept by **Show deleted messages** and messages from the basic group
+that predates a migration. This includes replacements from bot replies, web
+preview collages, and rich messages. Videos found only in the display pass
+are marked as retained in the manifest. If Telegram cannot refresh a displayed
+video's file reference, the exporter can use a complete local copy. A preview
+or incomplete stream does not count. In-memory deleted messages may not be
+recoverable after quitting GuGram.
 
 ## Accounts and chat-list indicators
 
@@ -121,8 +130,9 @@ not start network work.
   previews and traverses migrated group history separately. It flags known
   video previews without a downloadable document and media whose type cannot
   be established. Document video thumbnails, call streams, external embeds,
-  and links to other posts are not downloaded. History scans do not depend on loaded UI messages or the
-  standard exporter's takeout session.
+  and links to other posts are not downloaded. The server-history scan does
+  not require a loaded view or the standard exporter's takeout session. The
+  display pass supplements it with the current in-memory message model.
 - Requests paginate by decreasing message ID, continue until an empty page, and
   reject non-advancing responses. The first page supplies each source's snapshot
   upper bound. Two scans and three file operations run concurrently at most.

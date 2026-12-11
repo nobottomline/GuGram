@@ -2237,18 +2237,27 @@ mtpRequestId ApiWrap::deleteConversationStep(
 		not_null<PeerData*> peer,
 		ConversationDeleteStep step,
 		int maxId,
+		Fn<bool()> checkBeforeApplyingReply,
 		Fn<void(ConversationDeleteResult, const MTP::Error *)> callback) {
 	using Result = ConversationDeleteResult;
 	const auto chat = peer->asChat();
 	const auto channel = peer->asChannel();
-	if (peer->isSelf() || (chat && chat->amCreator()) || (channel && channel->amCreator())) {
+	const auto emptyHistory = (step == ConversationDeleteStep::EmptyHistory);
+	if (maxId <= 0 || (emptyHistory && !peer->isUser()) || peer->isSelf()
+		|| (chat && chat->amCreator()) || (channel && channel->amCreator())) {
 		callback(Result::Failed, nullptr);
 		return 0;
 	}
 	const auto shared = std::make_shared<decltype(callback)>(std::move(callback));
-	const auto complete = [=] {
-		_session->data().deleteConversationLocally(peer);
-		(*shared)(Result::Done, nullptr);
+	const auto complete = [=] { (*shared)(Result::Done, nullptr); };
+	const auto canApply = [=, check = std::move(checkBeforeApplyingReply)] {
+		// A history or membership reply can release queued updates that
+		// remove messages, before the caller's explicit local cleanup.
+		if (!check()) {
+			(*shared)(Result::CoverageChanged, nullptr);
+			return false;
+		}
+		return true;
 	};
 	const auto fail = [=](const MTP::Error &error) {
 		(*shared)(Result::Failed, &error);
@@ -2259,6 +2268,9 @@ mtpRequestId ApiWrap::deleteConversationStep(
 			return 0;
 		}
 		return request(LeaveChannelRequest(channel)).done([=](const MTPUpdates &updates) {
+			if (!canApply()) {
+				return;
+			}
 			channel->ptsSetWaitingForShortPoll(-1);
 			applyUpdates(updates);
 			complete();
@@ -2277,6 +2289,9 @@ mtpRequestId ApiWrap::deleteConversationStep(
 			return 0;
 		}
 		return request(LeaveChatRequest(chat)).done([=](const MTPUpdates &updates) {
+			if (!canApply()) {
+				return;
+			}
 			applyUpdates(updates);
 			next();
 		}).fail([=](const MTP::Error &error) {
@@ -2287,30 +2302,37 @@ mtpRequestId ApiWrap::deleteConversationStep(
 			}
 		}).handleAllErrors().send();
 	}
-	const auto refreshHistory = [=] {
-		const auto history = _session->data().history(peer);
-		if (maxId > 0) {
-			history->clearUpTill(MsgId(maxId));
-			if (const auto last = history->lastServerMessage(); last && last->id <= MsgId(maxId)) {
-				history->applyDialogTopMessage(0);
-			}
-		}
-		history->clear(History::ClearType::Unload);
-		history->owner().histories().requestDialogEntry(history);
-		(*shared)(Result::Done, nullptr);
-	};
-	if (!maxId) {
-		refreshHistory();
-		return 0;
-	}
 	return request(DeleteHistoryRequest(peer, false, false, maxId)).done([=](
 			const MTPmessages_AffectedHistory &affected) {
+		if (!canApply()) {
+			return;
+		}
 		if (applyAffectedHistoryPts(peer, affected) > 0) {
-			(*shared)(Result::MoreHistory, nullptr);
+			(*shared)(emptyHistory ? Result::Failed : Result::MoreHistory, nullptr);
 		} else {
-			refreshHistory();
+			complete();
 		}
 	}).fail(fail).handleAllErrors().send();
+}
+
+void ApiWrap::applyConversationDeletion(
+		not_null<PeerData*> peer,
+		ConversationDeleteStep step,
+		int maxId) {
+	if (peer->isChannel()) {
+		_session->data().deleteConversationLocally(peer);
+		return;
+	}
+	const auto history = _session->data().history(peer);
+	if (step == ConversationDeleteStep::History) {
+		// The caller clears the verified retained items separately.
+		history->clearUpTill(MsgId(maxId), History::RetainedItems::Preserve);
+		if (const auto last = history->lastServerMessage(); last && last->id <= MsgId(maxId)) {
+			history->applyDialogTopMessage(0);
+		}
+	}
+	history->clear(History::ClearType::Unload);
+	history->owner().histories().requestDialogEntry(history);
 }
 
 void ApiWrap::deleteHistory(

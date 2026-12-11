@@ -1439,7 +1439,7 @@ void ApplyChannelUpdate(
 	}
 	if (const auto history = channel->owner().historyLoaded(channel)) {
 		if (const auto available = update.vavailable_min_id()) {
-			history->clearUpTill(available->v);
+			history->clearUpTill(available->v, History::RetainedItems::Preserve);
 		}
 		const auto folderId = update.vfolder_id().value_or_empty();
 		const auto folder = folderId

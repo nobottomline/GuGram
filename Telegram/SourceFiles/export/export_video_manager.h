@@ -1,7 +1,10 @@
 #pragma once
 
 #include "base/weak_ptr.h"
+#include "data/data_msg_id.h"
 #include "export/export_video_status.h"
+
+#include <optional>
 
 namespace Main {
 class Session;
@@ -14,13 +17,14 @@ class ScanMediaWatch;
 
 namespace AutomationData {
 class ChannelScanVersion;
+struct Verdict;
 } // namespace AutomationData
 
 enum class AutomationStart { Started, Busy, ManualConflict };
 
 enum class AutomationExport {
 	Running, Complete, Changed, UnstableSnapshot,
-	AccessLost, QuizIncomplete, PartialWebPage, MutablePoll, AmbiguousDocument, ScanFailed, WaitExpired,
+	AccessLost, QuizIncomplete, PartialWebPage, DisplayIncomplete, RetainedPoll, MutablePoll, AmbiguousDocument, ScanFailed, WaitExpired,
 	Failed, ManifestTooLarge,
 };
 
@@ -45,6 +49,9 @@ public:
 		int &maxId,
 		AutomationData::ChannelScanVersion &channelVersion,
 		QString *waitFailure = nullptr) const;
+	[[nodiscard]] std::optional<std::vector<FullMsgId>> recheckDisplayCoverage(
+		const QString &folder,
+		const AutomationData::Verdict &verdict) const;
 	[[nodiscard]] VideoExportState state(not_null<PeerData*> peer) const;
 	[[nodiscard]] static QString StateText(VideoExportState state);
 

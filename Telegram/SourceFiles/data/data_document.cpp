@@ -347,6 +347,7 @@ void DocumentData::setattributes(
 		| Flag::HasAttachedStickers
 		| Flag::UseTextColor
 		| Flag::SilentVideo
+		| Flag::VideoAttribute
 		| kStreamingSupportedMask);
 	_flags |= kStreamingSupportedUnknown;
 
@@ -404,6 +405,7 @@ void DocumentData::setattributes(
 				UpdateStickerSetIdentifier(info->set, data.vstickerset());
 			}
 		}, [&](const MTPDdocumentAttributeVideo &data) {
+			_flags |= Flag::VideoAttribute;
 			if (type == FileDocument) {
 				type = data.is_round_message()
 					? RoundVideoDocument
@@ -1898,6 +1900,10 @@ bool DocumentData::isSharedMediaMusic() const {
 
 bool DocumentData::isVideoFile() const {
 	return (type == VideoDocument);
+}
+
+bool DocumentData::hasVideoAttribute() const {
+	return (_flags & Flag::VideoAttribute);
 }
 
 bool DocumentData::isSilentVideo() const {

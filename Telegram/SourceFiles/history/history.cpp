@@ -4478,12 +4478,13 @@ void History::clear(ClearType type, bool markEmpty) {
 	owner().sendHistoryChangeNotifications();
 }
 
-void History::clearUpTill(MsgId availableMinId) {
+void History::clearUpTill(MsgId availableMinId, RetainedItems retained) {
 	auto remove = std::vector<not_null<HistoryItem*>>();
 	remove.reserve(_items.size());
 	for (const auto &item : _items) {
 		const auto itemId = item->id;
-		if (!item->isRegular()) {
+		if (!item->isRegular()
+			|| (retained == RetainedItems::Preserve && item->isDeletedByOther())) {
 			continue;
 		} else if (itemId == availableMinId) {
 			owner().scheduleItemPhotoCacheClear(item.get());

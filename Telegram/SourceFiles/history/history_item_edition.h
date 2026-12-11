@@ -50,6 +50,8 @@ struct HistoryMessageEdition {
 	HistoryMessageSuggestInfo suggest;
 	std::shared_ptr<const Iv::RichPage> richPage;
 	const MTPMessageMedia *mtpMedia = nullptr;
+	bool hasServerMediaFlags = false;
+	bool videoProcessingPending = false;
 	const MTPMessageReactions *mtpReactions = nullptr;
 	const MTPFactCheck *mtpFactcheck = nullptr;
 	QString fromRank;
@@ -62,4 +64,5 @@ struct HistoryMessageContent {
 	std::shared_ptr<const Iv::RichPage> richPage;
 	bool invertMedia = false;
 	bool hideEdited = false;
+	bool unrepresentedAttachments = false;
 };

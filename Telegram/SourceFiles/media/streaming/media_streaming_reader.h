@@ -31,6 +31,12 @@ class Loader;
 struct LoadedPart;
 enum class Error;
 
+[[nodiscard]] bool ReadCompleteCachedFile(
+	Storage::Cache::Key key,
+	int64 size,
+	const Fn<QByteArray(Storage::Cache::Key)> &read,
+	const Fn<bool(const QByteArray &)> &write);
+
 class Reader final : public base::has_weak_ptr {
 public:
 	enum class FillState : uchar {

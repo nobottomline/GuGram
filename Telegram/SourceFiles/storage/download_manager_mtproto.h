@@ -209,6 +209,9 @@ private:
 	virtual bool feedPart(int64 offset, const QByteArray &bytes) = 0;
 	virtual bool setWebFileSizeHook(int64 size);
 	virtual void cancelOnFail() = 0;
+	virtual void cancelOnFileReferenceFailure() {
+		cancelOnFail();
+	}
 
 	void cancelRequest(mtpRequestId requestId);
 	void makeRequest(const RequestData &requestData);

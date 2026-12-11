@@ -258,6 +258,9 @@ public:
 		return _deletedByOther;
 	}
 	void markAsDeletedByOther();
+	[[nodiscard]] bool hasUnrepresentedAttachments() const {
+		return _unrepresentedAttachments || _videoProcessingPending;
+	}
 	[[nodiscard]] bool out() const {
 		return _flags & MessageFlag::Outgoing;
 	}
@@ -487,6 +490,7 @@ public:
 	[[nodiscard]] bool canBeEdited() const;
 	[[nodiscard]] bool canStopPoll() const;
 	[[nodiscard]] bool forbidsForward() const;
+	[[nodiscard]] bool hasForwardProtection() const;
 	[[nodiscard]] bool forbidsSaving() const;
 	[[nodiscard]] bool allowsSendNow() const;
 	[[nodiscard]] bool allowsReschedule() const;
@@ -767,6 +771,7 @@ private:
 		const MTPDmessageFwdHeader &data);
 	void createComponents(const MTPDmessage &data);
 	void setMedia(const MTPMessageMedia &media);
+	void checkUnrepresentedAttachments(const MTPMessageMedia *media);
 	void applyServiceDateEdition(const MTPDmessageService &data);
 	void setReactions(const MTPMessageReactions *reactions);
 	[[nodiscard]] bool changeReactions(const MTPMessageReactions *reactions);
@@ -816,6 +821,8 @@ private:
 	mutable PeerData *_displayFrom = nullptr;
 	mutable MessageFlags _flags = 0;
 	bool _deletedByOther = false;
+	bool _unrepresentedAttachments = false;
+	bool _videoProcessingPending = false;
 
 	TextWithEntities _text;
 

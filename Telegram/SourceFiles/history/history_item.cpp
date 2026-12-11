@@ -505,6 +505,7 @@ HistoryItem::HistoryItem(
 
 	// Called only for server-received messages, not locally created ones.
 	applyInitialEffectWatched();
+	_videoProcessingPending = data.is_video_processing_pending();
 
 	const auto media = data.vmedia();
 	const auto checked = media
@@ -595,6 +596,8 @@ HistoryItem::HistoryItem(
 			history->owner().histories().reportDelivery(this);
 		}
 	}
+	checkUnrepresentedAttachments(media);
+	_unrepresentedAttachments |= bool(data.vrich_message()) && !richPage();
 }
 
 HistoryItem::HistoryItem(
@@ -2027,6 +2030,7 @@ HistoryMessageContent HistoryItem::backupContent() {
 		.richPage = richPage(),
 		.invertMedia = invertMedia(),
 		.hideEdited = hideEditedBadge(),
+		.unrepresentedAttachments = _unrepresentedAttachments,
 	};
 }
 
@@ -2047,6 +2051,7 @@ void HistoryItem::applyContent(HistoryMessageContent &&content) {
 	}
 
 	_media = std::move(content.media);
+	_unrepresentedAttachments = content.unrepresentedAttachments;
 	setReplyMarkup(std::move(content.markup));
 
 	clearFullRichPage();
@@ -2365,6 +2370,9 @@ void HistoryItem::applyEdition(HistoryMessageEdition &&edition) {
 	//	}
 	//}
 
+	if (edition.hasServerMediaFlags) {
+		_videoProcessingPending = edition.videoProcessingPending;
+	}
 	const auto editingMedia = isEditingMedia();
 	const auto updatingSavedLocalEdit = !edition.savePreviousMedia
 		&& editingMedia;
@@ -2430,6 +2438,7 @@ void HistoryItem::applyEdition(HistoryMessageEdition &&edition) {
 			}
 		}
 	}
+	checkUnrepresentedAttachments(edition.mtpMedia);
 	const auto &checkedMedia = updatingSavedLocalEdit
 		? Get<HistoryMessageSavedMediaData>()->media
 		: _media;
@@ -2553,6 +2562,7 @@ void HistoryItem::setStoryFields(not_null<Data::Story*> story) {
 }
 
 void HistoryItem::applyEdition(const MTPDmessageService &message) {
+	_unrepresentedAttachments = _videoProcessingPending = false;
 	const auto wasNfr = Get<HistoryServiceNoForwardsRequest>();
 	const auto wasActionTaken = wasNfr && wasNfr->actionTaken;
 	const auto wasSublist = savedSublist();
@@ -2712,6 +2722,7 @@ void HistoryItem::applySentMessage(const MTPDmessage &data) {
 }
 
 void HistoryItem::updateSentContent(const MTPDmessage &data) {
+	_videoProcessingPending = data.is_video_processing_pending();
 	updateSentContent({
 		qs(data.vmessage()),
 		Api::EntitiesFromMTP(
@@ -2810,6 +2821,7 @@ void HistoryItem::updateSentContent(
 			refreshSentMedia(media);
 		}
 	}
+	checkUnrepresentedAttachments(media);
 	history()->owner().requestItemResize(this);
 }
 
@@ -2904,6 +2916,7 @@ void HistoryItem::clearMediaAsExpired() {
 		});
 		_flags |= MessageFlag::ReactionsAllowed;
 	}
+	_unrepresentedAttachments = true;
 }
 
 void HistoryItem::addToUnreadThings(HistoryUnreadThings::AddType type) {
@@ -3273,6 +3286,10 @@ bool HistoryItem::forbidsForward() const {
 	if (_history->session().settings().bypassCopyProtection()) {
 		return false;
 	}
+	return hasForwardProtection();
+}
+
+bool HistoryItem::hasForwardProtection() const {
 	return (_flags & MessageFlag::NoForwards);
 }
 
@@ -5910,8 +5927,24 @@ void HistoryItem::createServiceFromMtp(const MTPDmessageService &message) {
 	setServiceMessageByAction(action);
 }
 
+void HistoryItem::checkUnrepresentedAttachments(const MTPMessageMedia *media) {
+	_unrepresentedAttachments = !_media && media && media->match([](const auto &data) {
+		using Type = std::decay_t<decltype(data)>;
+		if constexpr (std::is_same_v<Type, MTPDmessageMediaWebPage>) {
+			return data.vwebpage().type() != mtpc_webPageEmpty;
+		} else if constexpr (std::is_same_v<Type, MTPDmessageMediaDocument>) {
+			return !data.is_voice() || data.is_video() || data.is_round()
+				|| bool(data.valt_documents());
+		} else {
+			return std::is_same_v<Type, MTPDmessageMediaPhoto>
+				|| std::is_same_v<Type, MTPDmessageMediaUnsupported>;
+		}
+	});
+}
+
 void HistoryItem::setMedia(const MTPMessageMedia &media) {
 	_media = CreateMedia(this, media);
+	checkUnrepresentedAttachments(&media);
 	checkStoryForwardInfo();
 	checkBuyButton();
 }

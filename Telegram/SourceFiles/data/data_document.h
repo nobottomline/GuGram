@@ -200,6 +200,7 @@ public:
 	[[nodiscard]] bool isSongWithCover() const;
 	[[nodiscard]] bool isAudioFile() const;
 	[[nodiscard]] bool isVideoFile() const;
+	[[nodiscard]] bool hasVideoAttribute() const;
 	[[nodiscard]] bool isSilentVideo() const;
 	[[nodiscard]] bool isAnimation() const;
 	[[nodiscard]] bool isGifv() const;
@@ -341,6 +342,7 @@ private:
 		StoryDocument = 0x1000,
 		SilentVideo = 0x2000,
 		FileSaveForbidden = 0x4000,
+		VideoAttribute = 0x8000,
 	};
 	using Flags = base::flags<Flag>;
 	friend constexpr bool is_flag_type(Flag) { return true; };

@@ -98,6 +98,7 @@ struct ExportRun {
 	bool pendingPartial = false;
 	bool deleted = false;
 	bool deleteFailed = false;
+	bool displayCleanupFailed = false;
 	bool accessLost = false;
 	bool rightsRefreshed = false;
 	mtpRequestId rightsRequest = 0;
@@ -154,7 +155,7 @@ bool RecoveringDeletion(const Job &job, const ExportRun *run) {
 
 bool AwaitingDeletionOutcome(const ExportRun &run) {
 	return run.deleteRequest || run.deleted || run.pendingPartial
-		|| run.groupHistoryDeleted || run.deleteFailed;
+		|| run.groupHistoryDeleted || run.deleteFailed || run.displayCleanupFailed;
 }
 
 bool DeletionFinished(const ExportRun &run) {
@@ -952,9 +953,9 @@ void Automation::Impl::accountUpdateGap() {
 void Automation::Impl::fetchDrafts() {
 	_draftFetchRequest = sendRpc(MTPmessages_GetAllDrafts(), [=](const MTPUpdates &updates) {
 		_draftFetchRequest = 0;
-		if (_config == _observingConfig && _session->updates().historyUpdatesReady()) {
-			_session->api().applyUpdates(updates);
-			_draftsFetched = _session->updates().historyUpdatesReady();
+		auto &live = _session->updates();
+		if (_config == _observingConfig && live.historyUpdatesReady()) {
+			_draftsFetched = live.observeDraftSnapshot(updates) && live.historyUpdatesReady();
 		}
 		if (_draftsFetched) {
 			_draftFetchRetry = {};
@@ -1949,6 +1950,10 @@ bool Automation::Impl::processJob(
 		return false;
 	}
 	run.waits.clear(WaitReason::DeletionFlood);
+	if (run.displayCleanupFailed) {
+		transition(job, State::Attention, u"Telegram подтвердил удаление, но отображаемые видео не прошли повторную проверку"_q);
+		return true;
+	}
 	if (run.deleteFailed) {
 		transition(job, State::Attention, u"Telegram не подтвердил удаление чата"_q);
 		return true;
@@ -2104,6 +2109,12 @@ bool Automation::Impl::processJob(
 	case AutomationExport::PartialWebPage:
 		transition(job, State::Attention, u"Сообщение содержит неполную веб-страницу"_q);
 		break;
+	case AutomationExport::DisplayIncomplete:
+		transition(job, State::Attention, u"Не удалось подтвердить все отображаемые видео"_q);
+		break;
+	case AutomationExport::RetainedPoll:
+		transition(job, State::Attention, u"В сохранённом удалённом сообщении есть опрос"_q);
+		break;
 	case AutomationExport::MutablePoll:
 		transition(job, State::Attention, u"В чате есть опрос с изменяемыми вложениями"_q);
 		break;
@@ -2134,6 +2145,8 @@ bool Automation::Impl::processJob(
 		} else if (!matchesRescan(peer, run)) {
 			synchronizeHistory(peer, run);
 			restartExport(job, run, true);
+		} else if (maxId == 0 && !peer->isUser()) {
+			transition(job, State::Attention, u"История на сервере пуста. Из группы или канала нужно выйти вручную"_q);
 		} else {
 			run.rescanMaxId = maxId;
 			transition(job, State::Deleting);
@@ -2393,13 +2406,35 @@ void Automation::Impl::sendDeletion(
 		return;
 	}
 	const auto group = peerIsChat(peer->id);
-	const auto step = group && job.groupDeletion == GroupDeletion::None
-		? DeleteStep::GroupLeave : DeleteStep::History;
+	const auto maxId = *run.rescanMaxId;
+	const auto emptyHistory = (maxId == 0);
+	const auto leaveGroup = group && job.groupDeletion == GroupDeletion::None;
+	const auto step = leaveGroup ? DeleteStep::GroupLeave
+		: emptyHistory ? DeleteStep::EmptyHistory : DeleteStep::History;
+	const auto retained = _manager.recheckDisplayCoverage(run.folder, authorization.verdict);
+	if (!retained) {
+		transition(job, State::Attention, u"Не все отображаемые видео подтверждены перед удалением"_q);
+		return;
+	}
+	auto requestMaxId = maxId;
+	if (emptyHistory) {
+		auto ids = QVector<qint64>();
+		for (const auto &id : *retained) {
+			if (id.peer == peer->id) {
+				ids.push_back(id.msg.bare);
+			}
+		}
+		const auto bound = EmptyHistoryDeleteBound(peer->isUser(), ids);
+		if (!bound) {
+			transition(job, State::Attention, u"Нет проверенной границы для удаления пустого чата"_q);
+			return;
+		}
+		requestMaxId = *bound;
+	}
 	// No worker hop or manifest read after the final Telegram checks.
 	const auto disk = store();
 	const auto unchanged = disk.verdictUnchanged(job, authorization.verdictBytes);
 	refreshConfig();
-	const auto maxId = *run.rescanMaxId;
 	if (!unchanged || _activeConfigRevision != _configRevision
 		|| !disk.deletionStillArmed(job, maxId)
 		|| !run.confirmation.consume(job, authorization.verdict, Now(), MonotonicNow())) {
@@ -2407,16 +2442,53 @@ void Automation::Impl::sendDeletion(
 	}
 	run.deleteResponseDeadline = MonotonicNow() + 60'000;
 	run.deleteRequest = _session->api().deleteConversationStep(
-		peer, step, maxId, [=](DeleteResult result, const MTP::Error *error) {
+		peer, step, requestMaxId, [=] {
+			const auto &run = _runs[job.target.peer];
+			return _manager.recheckDisplayCoverage(run.folder, authorization.verdict).has_value();
+		}, [=](DeleteResult result, const MTP::Error *error) {
 			auto &run = _runs[job.target.peer];
 			run.deleteRequest = 0;
 			const auto now = MonotonicNow();
+			if (result == DeleteResult::CoverageChanged) {
+				run.displayCleanupFailed = true;
+				return;
+			}
 			if (now >= run.deleteResponseDeadline) {
 				run.interruptDeletion();
 				run.recovery.start(now);
 				return;
 			}
 			if (result == DeleteResult::Done) {
+				// The RPC confirmed the server operation, not the local
+				// attachments. Shared previews can change while it is in flight.
+				const auto retained = _manager.recheckDisplayCoverage(run.folder, authorization.verdict);
+				if (!retained || (emptyHistory && run.rescanChanged())) {
+					run.displayCleanupFailed = true;
+					return;
+				}
+				_session->api().applyConversationDeletion(peer, step, requestMaxId);
+				if (!retained->empty()) {
+					// Unloading history notifies listeners synchronously.
+					// Recheck before destroying the retained messages too.
+					const auto stillCovered = _manager.recheckDisplayCoverage(
+						run.folder, authorization.verdict);
+					if (!stillCovered || *stillCovered != *retained) {
+						run.displayCleanupFailed = true;
+						return;
+					}
+					auto &data = _session->data();
+					auto items = std::vector<not_null<HistoryItem*>>();
+					items.reserve(retained->size());
+					for (const auto &id : *retained) {
+						const auto item = data.message(id);
+						if (!item || !item->isDeletedByOther()) {
+							run.displayCleanupFailed = true;
+							return;
+						}
+						items.push_back(item);
+					}
+					data.destroyMessagesWithCacheCleanup(items);
+				}
 				if (group) {
 					run.groupHistoryDeleted = true;
 				} else {
@@ -2448,7 +2520,9 @@ bool Automation::Impl::reconcileDeletion(const Job &job, ExportRun &run, PeerId 
 		cancelRpc(base::take(run.rightsRequest));
 		run.recovery.retry(now);
 	}
-	if (run.deleteFailed || run.recovery.exhausted(now) || !id) {
+	// Empty history already predated the RPC. A probe cannot prove that
+	// Telegram accepted deletion, or that the in-memory items were cleared.
+	if (job.deleteMaxId == 0 || run.deleteFailed || run.recovery.exhausted(now) || !id) {
 		transition(job, State::Attention, WaitDetail(WaitReason::DeletionOutcome));
 		return true;
 	}

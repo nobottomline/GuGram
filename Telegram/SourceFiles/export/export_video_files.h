@@ -2,6 +2,7 @@
 
 #include "export/export_json_file.h"
 
+#include <QtCore/QByteArray>
 #include <QtCore/QString>
 #include <QtCore/QJsonObject>
 #include <QtCore/QMap>
@@ -21,6 +22,7 @@ struct Entry {
 	QString status;
 	QString error;
 	QString sha256;
+	bool retained = false;
 };
 
 struct ScanSourceStats {
@@ -42,6 +44,7 @@ struct ScanSourceStats {
 	qint64 webpageWithEmbed = 0;
 	qint64 webpageVideoPreviewWithoutDocument = 0;
 	qint64 messageNoForwards = 0;
+	qint64 retainedDeletedVideoMessages = 0;
 	bool requiresBypass = false;
 	bool bypassEnabled = false;
 };
@@ -75,12 +78,13 @@ bool Complete(
 	const Entry &entry,
 	const std::atomic<bool> *cancelled = nullptr);
 QString Checksum(const QString &path, const std::atomic<bool> *cancelled = nullptr);
+[[nodiscard]] QByteArray CompleteCachePayload(QByteArray bytes, qint64 size);
 QString Copy(
 	const QString &source,
 	const QString &destination,
 	qint64 size,
 	const std::atomic<bool> &cancelled,
-	const QString &expectedSha256 = {},
+	const QString &expectedSha256,
 	bool privateFile = false);
 QString Publish(
 	const QString &partial,

@@ -262,9 +262,10 @@ struct RichPage {
 	int views = 0;
 	std::vector<Block> blocks;
 
-	friend inline bool operator==(
-		const RichPage &,
-		const RichPage &) = default;
+	friend inline bool operator==(const RichPage &a, const RichPage &b) {
+		return a.url == b.url && a.rtl == b.rtl && a.part == b.part
+			&& a.views == b.views && a.blocks == b.blocks;
+	}
 };
 
 struct RichPageBlocksSlice {

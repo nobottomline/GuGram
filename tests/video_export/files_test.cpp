@@ -54,6 +54,7 @@ void TestScanStats(const QString &folder, Manifest manifest) {
 			.webpageWithEmbed = 7,
 			.webpageVideoPreviewWithoutDocument = 6,
 			.messageNoForwards = 14,
+			.retainedDeletedVideoMessages = 2,
 			.requiresBypass = true,
 		},
 		{ .historyPages = 1, .bypassEnabled = true },
@@ -88,11 +89,13 @@ void TestScanStats(const QString &folder, Manifest manifest) {
 		{ "webpage_with_embed", 7 },
 		{ "webpage_video_preview_without_document", 6 },
 		{ "message_noforwards", 14 },
+		{ "retained_deleted_video_messages", 2 },
 		{ "requires_bypass", true },
 		{ "bypass_enabled", false },
 	}, "stats contain only aggregate counters and flags");
 	Require(second.value("history_pages").toInt() == 1
 		&& second.value("messages_scanned").toInt(-1) == 0
+		&& second.value("retained_deleted_video_messages").toInt(-1) == 0
 		&& second.value("bypass_enabled").toBool(), "count the final empty history page");
 	auto restored = Manifest{ manifest.account, manifest.peer, manifest.title, manifest.state };
 	Require(Read(folder, restored).isEmpty() && Write(folder, restored).isEmpty()
@@ -150,6 +153,7 @@ int main(int argc, char **argv) {
 	Require(Read(folder, read).isEmpty(), "resume manifest");
 	Require(read.scanStats.isEmpty(), "old manifests may omit scan stats");
 	Require(read.entries[Key(entry)].document == entry.document, "64-bit document identity roundtrip");
+	Require(!read.entries[Key(entry)].retained, "legacy receipts default to an ordinary occurrence");
 	Require(Complete(folder, read.entries[Key(entry)]), "recover crash after publish before UI update");
 	auto otherAccount = Manifest{ "other", "123" };
 	Require(!Read(folder, otherAccount).isEmpty(), "reject wrong account");
@@ -167,27 +171,41 @@ int main(int argc, char **argv) {
 	Require(!automated.telegramDownloadsOnly && !Complete(folder, automated.entries[Key(entry)]),
 		"a manual or legacy hash does not let an automated job reuse a file");
 	manifest.privateFiles = manifest.telegramDownloadsOnly = true;
+	manifest.entries[Key(entry)].retained = true;
 	Require(Write(folder, manifest).isEmpty() && Read(folder, automated).isEmpty(),
 		"roundtrip the Telegram-only manifest");
-	Require(automated.telegramDownloadsOnly && Complete(folder, automated.entries[Key(entry)]),
-		"reuse a matching Telegram download from this folder");
+	Require(automated.telegramDownloadsOnly && automated.entries[Key(entry)].retained
+		&& Complete(folder, automated.entries[Key(entry)]),
+		"retained provenance roundtrips without changing identity or receipt verification");
 	Put(destination, "abd");
 	Require(!Complete(folder, automated.entries[Key(entry)]), "reject a changed automated download");
 	Put(destination, "abc");
 	const auto copy = path("copy.mp4");
 	Require(Copy(destination, copy, 3, cancelled, entry.sha256).isEmpty(), "copy duplicate to separate file");
 	Require(Get(copy) == "abc", "duplicate bytes preserved");
-	Require(!Copy(destination, copy, 3, cancelled).isEmpty(), "never overwrite destination");
+	Require(!Copy(destination, copy, 3, cancelled, entry.sha256).isEmpty(), "never overwrite destination");
 	Require(Get(copy) == "abc", "collision leaves destination intact");
-	const auto wrongHash = path("wrong-hash.mp4");
-	Require(!Copy(destination, wrongHash, 3, cancelled, QString(64, '0')).isEmpty(), "detect source changing during copy");
-	Require(!QFile::exists(wrongHash), "discard invalid copy before commit");
+	const auto unverified = path("unverified.mp4");
+	Put(destination, "abd");
+	Require(!Copy(destination, unverified, 3, cancelled, {}).isEmpty(), "never copy a same-size file without a known hash");
+	Require(!Copy(destination, unverified, 3, cancelled, entry.sha256).isEmpty(), "reject a saved file edited without changing its size");
+	Require(!QFile::exists(unverified), "discard unverified copies before commit");
+	Put(destination, "abc");
 	cancelled.store(true);
 	const auto aborted = path("aborted.mp4");
-	Require(!Copy(destination, aborted, 3, cancelled).isEmpty(), "cancel copy");
+	Require(!Copy(destination, aborted, 3, cancelled, entry.sha256).isEmpty(), "cancel copy");
 	Require(!QFile::exists(aborted), "cancel leaves no final file");
 	cancelled.store(false);
-	Require(!Copy(destination, aborted, 4, cancelled).isEmpty(), "reject wrong source size");
+	Require(!Copy(destination, aborted, 4, cancelled, entry.sha256).isEmpty(), "reject wrong source size");
+	Require(CompleteCachePayload("abc", 3) == "abc"
+		&& CompleteCachePayload("partial:abc", 3) == "abc",
+		"accept only the complete document bytes, stripping the cache marker");
+	Require(CompleteCachePayload({}, 3).isEmpty()
+		&& CompleteCachePayload("partial:ab", 3).isEmpty()
+		&& CompleteCachePayload("abcx", 3).isEmpty()
+		&& CompleteCachePayload("partial:a", 9).isEmpty()
+		&& CompleteCachePayload("partial:", 0).isEmpty(),
+		"missing, empty or incorrectly sized cache data cannot complete the video");
 	Put(partial, "ab");
 	Require(!Publish(partial, aborted, 3).isEmpty(), "reject incomplete network file");
 	Require(!QFile::exists(aborted), "incomplete file is not published");

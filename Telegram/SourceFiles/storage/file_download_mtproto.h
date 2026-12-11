@@ -66,6 +66,7 @@ private:
 	int64 takeNextRequestOffset() override;
 	bool feedPart(int64 offset, const QByteArray &bytes) override;
 	void cancelOnFail() override;
+	void cancelOnFileReferenceFailure() override;
 	bool setWebFileSizeHook(int64 size) override;
 
 	bool _lastComplete = false;

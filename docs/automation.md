@@ -72,8 +72,13 @@ between accepting a request and removing its file, it acknowledges the
 same file without starting a second run. GuGram never clears command drafts
 directly. To retry, leave a new draft, send a new reply or submit a new request.
 
-Automated jobs download directly from Telegram into their own folder. They
-never use cached files, manual exports, or files from another job's folder.
+Automated jobs download directly from Telegram into their own folder. For a
+video still displayed in the chat, if Telegram cannot refresh the file
+reference, GuGram reads only its own Telegram media cache. It saves a copy
+only if it can read every byte in one pass and the byte count matches the
+Telegram document. It never uses saved or downloaded files from outside its
+cache for this fallback, even if they are the right size. If the cache has
+no complete copy, the job goes to attention.
 The manual exporter refuses the active automation root and any destination
 inside it, including paths that resolve there through a symbolic link.
 A manual export for the same chat elsewhere can run alongside automation.
@@ -193,20 +198,58 @@ inspect both the primary document and its alternatives. A video attribute
 takes precedence over a declared `video/*` MIME type. The overlapping
 `rich_message`, `webpage_with_embed`, `webpage_video_preview_without_document`
 and `message_noforwards` counters describe additional properties.
+`retained_deleted_video_messages` counts in-memory deleted messages with at
+least one recognized video document, separately from the server page totals.
 A video preview without a document is a web page of type video with a
 preview photo but no direct document. `requires_bypass` and
 `bypass_enabled` record the source's forwarding restriction and the client
 setting when its first page arrived. The counts describe the top-level
-history response and do not change video classification. The statistics
-contain no IDs, names, message text or filenames. The final rescan does not
+history response and the separate local scan. They do not change video
+classification or contain IDs, names, message text or filenames. The final rescan does not
 rewrite the export manifest, and coverage does not depend on these fields.
 
 Only a verified verdict for the same
 run, covering every manifest key and hash, can complete a job. A missing,
 pending or stale verdict never authorizes deletion. A deletion job rescans
 the full history, including the basic group history that predates a
-supergroup migration. Both scans use the same attachment traversal as manual
-exports. Missing, ambiguous or undownloadable videos put the job in attention.
+supergroup migration.
+
+Migration discovery reads the old chat ID and its forwarding restriction
+without applying full channel info to the live chat. Draft discovery reads
+commands without applying drafts or their previews to the live chat. If a
+real sync reports a new history availability boundary, it keeps messages
+already marked as deleted by someone else.
+
+The export includes what GuGram displays. After the server-history pass in
+both scans, GuGram walks all in-memory messages in the chat and its migrated
+source. It uses the current attachments, including bot replies that temporarily
+replace a message, applied web previews and collages, and nested rich content.
+A video found only in this pass is kept as `"retained": true` and uses the
+same occurrence key and file verification as a server-history video.
+Deleted messages still visible in the chat are included. If a known retained
+occurrence disappears after restart and is not in server history, GuGram puts
+the job in attention without dropping its receipt. Local retention also does
+not survive server-side deletion of a forum topic. When the client learns
+that the topic was deleted, it removes the topic's locally kept messages.
+A missing or unidentified displayed video also puts the job in attention.
+A retained deleted message with a poll remains a blocker because the shared
+poll can change independently.
+
+An empty server history is not proof that a deletion request succeeded. In
+a private chat or bot dialog, GuGram uses the highest verified retained
+message ID as a positive deletion bound. It never sends an unbounded
+history deletion to replace a zero server head. With an empty history,
+basic groups, channels and supergroups go to attention without a leave
+request or local cleanup. Leaving cannot be bounded by a message ID.
+
+Immediately before every deletion request and again before its local
+cleanup, GuGram checks the currently displayed videos against the verified
+verdict by chat, message, document, size and hash. If any displayed video is
+unidentified or lacks a matching verified receipt, GuGram stops and puts the
+job in attention. This applies to ordinary messages as well as retained
+deleted messages, even if Telegram already confirmed the server request.
+Only the exact retained message IDs from the final scan may be explicitly
+cleared. An uncertain response also leaves the job in attention.
 A partial cached web page also puts an automated job in attention in either
 scan. GuGram does not try to fetch the full page. An open-answer poll or an
 unclosed poll with answer attachments puts the job in attention in either
@@ -237,7 +280,7 @@ closed paid or invoice media is unavailable, even if the preview has no
 unlock the attachment or spend Stars. If the migration source is unconfirmed,
 GuGram loads full channel info. Any new, replaced or
 missing occurrence returns the job to export. After a complete export scan,
-missing occurrences are dropped from the manifest without removing their files.
+missing server occurrences are dropped from the manifest without removing their files.
 The job stays in export until the resulting manifest is complete. A verdict for
 a larger set of occurrences cannot authorize deletion after pruning.
 
@@ -318,17 +361,18 @@ the current process, even if the ingest service never answers. The ingest servic
 nonces it has seen across restarts and writes a lasting attention verdict
 if it sees more than five.
 
-Users and bots use bounded history deletion. Basic groups leave first, then
-delete bounded history, with a separate confirmation for each request.
+Users and bots use bounded history deletion. Basic groups with nonempty
+server history leave first, then delete bounded history, with a separate
+confirmation for each request.
 GuGram records the group's confirmed stages separately from the bound so a
 restart does not repeat a confirmed leave or mistake it for confirmed history
 removal. Once Telegram confirms the leave, GuGram retries only the state write
 every ten seconds until `left` is saved. It neither repeats the leave nor starts
 history deletion while that write is pending. After the write succeeds, new
 commands can be accepted and the separate history step still requires its own
-fresh confirmation. Once the history deletion is confirmed, GuGram retries writing
-`done` every ten seconds until the write succeeds. It does not ask Telegram
-to delete again or move the job to `attention`. If GuGram restarts with an
+fresh confirmation. Once Telegram confirms history deletion and displayed
+videos pass the local cleanup checks, GuGram retries writing `done` every ten
+seconds until the write succeeds. It does not ask Telegram to delete again. If GuGram restarts with an
 armed step or waits 60 seconds without
 a deletion response, it checks the outcome using the saved history bound or
 the account's membership. The bounded check starts below the first excluded
@@ -341,7 +385,8 @@ in attention and does not resend the deletion for that run.
 If Telegram reports a partial history deletion, GuGram records the outcome
 and rescans before continuing. The scan may find fewer occurrences than the
 verified manifest, but an added or replaced video still requires a new export
-and verdict. Channels and supergroups use leave without deleting history. GuGram never
+and verdict. Channels and supergroups with nonempty server history use leave
+without deleting history. GuGram never
 revokes messages for anyone else, deletes anything in Saved Messages, or
 leaves a group or channel owned by the account. It checks Telegram for the
 outcome of an interrupted deletion before trying again.

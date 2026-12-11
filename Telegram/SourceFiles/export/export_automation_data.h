@@ -396,6 +396,8 @@ struct SavedCursor {
 	bool connected, bool directAnswered, bool dialogsComplete);
 [[nodiscard]] bool SameOccurrences(
 	const VideoFiles::Manifest &manifest, const QSet<QString> &seen);
+[[nodiscard]] int MissingRetainedOccurrences(
+	const VideoFiles::Manifest &manifest, const QSet<QString> &seen);
 void PruneUnseen(VideoFiles::Manifest &manifest, const QSet<QString> &seen);
 [[nodiscard]] bool Exported(const VideoFiles::Manifest &manifest);
 [[nodiscard]] bool ForRun(const Verdict &verdict, const Job &job);
@@ -403,11 +405,20 @@ void PruneUnseen(VideoFiles::Manifest &manifest, const QSet<QString> &seen);
 	const Verdict &verdict,
 	const Job &job,
 	const VideoFiles::Manifest &manifest);
+using DisplayedVideos = QMap<QString, qint64>; // Occurrence key -> size.
+[[nodiscard]] bool DisplayedVideosCovered(
+	const DisplayedVideos &current,
+	const VideoFiles::Manifest &manifest,
+	const Verdict &verdict);
 [[nodiscard]] State RestartUnstableRescan(Job &job);
 [[nodiscard]] bool CanTransition(State from, State to);
 [[nodiscard]] SavedCursor ParseSavedCursor(const QJsonObject &json);
 [[nodiscard]] QJsonObject Serialize(const SavedCursor &cursor);
 [[nodiscard]] int BoundedHistoryOffset(int inclusiveMaxId);
+// Only private dialogs can use a retained ID in place of a zero server head.
+[[nodiscard]] std::optional<int> EmptyHistoryDeleteBound(
+	bool privateDialog,
+	const QVector<qint64> &retainedIds);
 [[nodiscard]] QVector<SavedCommand> MatchSaved(
 	QVector<SavedMessage> messages,
 	int cursor);

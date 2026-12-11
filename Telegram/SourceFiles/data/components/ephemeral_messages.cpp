@@ -93,8 +93,13 @@ struct ParsedCommand {
 		.invertMedia = data.is_invert_media(),
 		.hideEdited = true,
 	};
+	if (const auto media = data.vmedia()) {
+		result.unrepresentedAttachments = !result.media
+			&& media->type() != mtpc_messageMediaEmpty;
+	}
 	if (const auto richMessage = data.vrich_message()) {
 		result.richPage = Iv::ParseRichPage(session, *richMessage);
+		result.unrepresentedAttachments |= !result.richPage;
 	}
 	return result;
 }

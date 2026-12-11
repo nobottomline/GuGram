@@ -3520,6 +3520,16 @@ HistoryItem *Session::message(FullMsgId itemId) const {
 	return message(itemId.peer, itemId.msg);
 }
 
+void Session::enumerateMessages(
+		PeerId peer,
+		Fn<void(not_null<HistoryItem*>)> action) const {
+	if (const auto list = messagesList(peer)) {
+		for (const auto &[id, item] : *list) {
+			action(item);
+		}
+	}
+}
+
 void Session::removeReactionsFromParticipant(
 		not_null<PeerData*> peer,
 		MsgId msgId,
@@ -4461,6 +4471,8 @@ not_null<WebPageData*> Session::webpage(
 void Session::webpageApplyFields(
 		not_null<WebPageData*> page,
 		const MTPDwebPage &data) {
+	const auto document = data.vdocument();
+	const auto cachedPage = data.vcached_page();
 	auto description = TextWithEntities{
 		qs(data.vdescription().value_or_empty())
 	};
@@ -4472,7 +4484,6 @@ void Session::webpageApplyFields(
 	TextUtilities::ParseEntities(description, parseFlags);
 	const auto pendingTill = TimeId(0);
 	const auto photo = data.vphoto();
-	const auto document = data.vdocument();
 	const auto lookupInAttribute = [&](
 			const MTPDwebPageAttributeTheme &data) -> DocumentData* {
 		if (const auto documents = data.vdocuments()) {
@@ -4634,7 +4645,6 @@ void Session::webpageApplyFields(
 		}
 	}
 	const auto type = story ? WebPageType::Story : ParseWebPageType(data);
-	const auto cachedPage = data.vcached_page();
 	const auto ivPhoto = photo ? processPhoto(*photo).get() : nullptr;
 	const auto ivDocument = document ? processDocument(*document).get() : nullptr;
 	const auto richPage = (cachedPage && !IgnoreIv(type))

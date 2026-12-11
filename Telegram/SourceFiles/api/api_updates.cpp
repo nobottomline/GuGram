@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_authorizations.h"
 #include "api/api_channel_difference.h"
+#include "api/api_cloud_draft_updates.h"
 #include "api/api_user_names.h"
 #include "api/api_chat_participants.h"
 #include "api/api_global_privacy.h"
@@ -230,39 +231,19 @@ bool HasForceLogoutNotification(const MTPUpdates &updates) {
 	return false;
 }
 
-void ObserveDraftUpdates(
+bool ObserveDraftUpdates(
 		Export::Automation *automation,
 		const MTPUpdates &updates) {
-	if (!automation) {
-		return;
-	}
-	const auto observe = [&](const MTPUpdate &update) {
-		if (update.type() != mtpc_updateDraftMessage) {
+	return VisitChatDraftUpdates(updates, [&](const MTPPeer &id, const MTPDraftMessage &message) {
+		if (!automation) {
 			return;
 		}
-		const auto &data = update.c_updateDraftMessage();
-		if (data.vtop_msg_id() || data.vsaved_peer_id()) {
-			return;
-		}
-		const auto peer = peerFromMTP(data.vpeer());
-		data.vdraft().match([&](const MTPDdraftMessage &draft) {
+		const auto peer = peerFromMTP(id);
+		message.match([&](const MTPDdraftMessage &draft) {
 			automation->cloudDraftChanged(peer, draft);
 		}, [&](const MTPDdraftMessageEmpty &draft) {
 			automation->cloudDraftCleared(peer, draft.vdate().value_or_empty());
 		});
-	};
-	const auto observeAll = [&](const MTPVector<MTPUpdate> &list) {
-		for (const auto &update : list.v) {
-			observe(update);
-		}
-	};
-	updates.match([&](const MTPDupdates &data) {
-		observeAll(data.vupdates());
-	}, [&](const MTPDupdatesCombined &data) {
-		observeAll(data.vupdates());
-	}, [&](const MTPDupdateShort &data) {
-		observe(data.vupdate());
-	}, [](const auto &) {
 	});
 }
 
@@ -1782,6 +1763,18 @@ void Updates::applyUpdates(
 	session().data().sendHistoryChangeNotifications();
 }
 
+bool Updates::observeDraftSnapshot(const MTPUpdates &updates) {
+	// Load peer metadata for resolving commands, but never feed the draft
+	// updates into the session. Draft previews can share IDs with history.
+	updates.match([&](const auto &data) {
+		if constexpr (requires { data.vusers(); data.vchats(); }) {
+			session().data().processUsers(data.vusers());
+			session().data().processChats(data.vchats());
+		}
+	});
+	return ObserveDraftUpdates(_session->automation(), updates);
+}
+
 void Updates::feedUpdate(const MTPUpdate &update) {
 	switch (update.type()) {
 
@@ -2775,7 +2768,9 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		if (const auto channel = session().data().channelLoaded(d.vchannel_id())) {
 			channel->setAvailableMinId(d.vavailable_min_id().v);
 			if (const auto history = session().data().historyLoaded(channel)) {
-				history->clearUpTill(d.vavailable_min_id().v);
+				history->clearUpTill(
+					d.vavailable_min_id().v,
+					History::RetainedItems::Preserve);
 			}
 		}
 	} break;

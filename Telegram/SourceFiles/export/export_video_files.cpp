@@ -36,6 +36,7 @@ constexpr struct {
 	{ "webpage_with_embed", &ScanSourceStats::webpageWithEmbed },
 	{ "webpage_video_preview_without_document", &ScanSourceStats::webpageVideoPreviewWithoutDocument },
 	{ "message_noforwards", &ScanSourceStats::messageNoForwards },
+	{ "retained_deleted_video_messages", &ScanSourceStats::retainedDeletedVideoMessages },
 };
 
 QList<ScanSourceStats> ReadScanStats(const QJsonObject &object) {
@@ -202,6 +203,7 @@ QString Read(const QString &folder, Manifest &manifest) {
 			object.value(QStringLiteral("status")).toString(),
 			object.value(QStringLiteral("error")).toString(),
 			object.value(QStringLiteral("sha256")).toString(),
+			object.value(QStringLiteral("retained")) == QJsonValue(true),
 		};
 		const auto key = Key(entry);
 		if (!ValidName(entry.name) || entry.size <= 0 || entries.contains(key)) {
@@ -225,7 +227,7 @@ QString Read(const QString &folder, Manifest &manifest) {
 QString Write(const QString &folder, const Manifest &manifest) {
 	auto videos = QJsonArray();
 	for (const auto &entry : manifest.entries) {
-		videos.append(QJsonObject{
+		auto object = QJsonObject{
 			{ QStringLiteral("peer"), entry.peer },
 			{ QStringLiteral("message"), entry.message },
 			{ QStringLiteral("document"), entry.document },
@@ -234,7 +236,11 @@ QString Write(const QString &folder, const Manifest &manifest) {
 			{ QStringLiteral("status"), entry.status },
 			{ QStringLiteral("error"), entry.error },
 			{ QStringLiteral("sha256"), entry.sha256 },
-		});
+		};
+		if (entry.retained) {
+			object.insert(QStringLiteral("retained"), true);
+		}
+		videos.append(object);
 	}
 	auto root = QJsonObject{
 		{ QStringLiteral("schema"), 1 },
@@ -303,6 +309,14 @@ bool Complete(
 		&& Checksum(file.filePath(), cancelled) == entry.sha256;
 }
 
+QByteArray CompleteCachePayload(QByteArray bytes, qint64 size) {
+	const auto prefix = QByteArrayLiteral("partial:");
+	if (bytes.startsWith(prefix)) {
+		bytes.remove(0, prefix.size());
+	}
+	return (size > 0 && bytes.size() == size) ? std::move(bytes) : QByteArray();
+}
+
 QString Copy(
 		const QString &source,
 		const QString &destination,
@@ -310,6 +324,9 @@ QString Copy(
 		const std::atomic<bool> &cancelled,
 		const QString &expectedSha256,
 		bool privateFile) {
+	if (expectedSha256.isEmpty()) {
+		return QStringLiteral("The reusable file has no checksum.");
+	}
 	if (QFileInfo::exists(destination)) {
 		return QStringLiteral("Destination already exists; it was not overwritten.");
 	}
@@ -338,8 +355,7 @@ QString Copy(
 	if (cancelled.load()) {
 		return QStringLiteral("Cancelled");
 	}
-	if (!expectedSha256.isEmpty()
-		&& QString::fromLatin1(hash.result().toHex()) != expectedSha256) {
+	if (QString::fromLatin1(hash.result().toHex()) != expectedSha256) {
 		return QStringLiteral("The source video changed while copying.");
 	}
 	if (copied != size || !output.commit()) {

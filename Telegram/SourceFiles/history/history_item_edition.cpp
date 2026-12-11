@@ -27,6 +27,8 @@ HistoryMessageEdition::HistoryMessageEdition(
 	};
 	replyMarkup = HistoryMessageMarkupData(message.vreply_markup());
 	mtpMedia = message.vmedia();
+	hasServerMediaFlags = true;
+	videoProcessingPending = message.is_video_processing_pending();
 	mtpReactions = message.vreactions();
 	mtpFactcheck = message.vfactcheck();
 	if (const auto data = message.vrich_message()) {

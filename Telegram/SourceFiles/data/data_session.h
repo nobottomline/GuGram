@@ -580,6 +580,9 @@ public:
 
 	void registerMessage(not_null<HistoryItem*> item);
 	void unregisterMessage(not_null<HistoryItem*> item);
+	void enumerateMessages(
+		PeerId peer,
+		Fn<void(not_null<HistoryItem*>)> action) const;
 
 	void registerMessageTTL(TimeId when, not_null<HistoryItem*> item);
 	void unregisterMessageTTL(TimeId when, not_null<HistoryItem*> item);

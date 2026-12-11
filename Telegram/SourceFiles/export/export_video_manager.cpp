@@ -1,10 +1,11 @@
 #include "export/export_video_manager.h"
 
-#include "apiwrap.h"
 #include "api/api_updates.h"
 #include "export/export_automation_disk.h"
 #include "export/export_video_extended_media.h"
+#include "export/export_video_display.h"
 #include "export/export_video_files.h"
+#include "export/export_video_migration.h"
 #include "export/export_video_rich.h"
 #include "export/export_video_scan.h"
 #include "main/main_session.h"
@@ -16,10 +17,22 @@
 #include "data/data_user.h"
 #include "data/data_web_page.h"
 #include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_components.h"
 #include "data/data_document.h"
+#include "data/data_game.h"
+#include "data/data_poll.h"
+#include "data/data_star_gift.h"
+#include "data/data_stories.h"
+#include "data/data_story.h"
 #include "data/data_file_origin.h"
+#include "data/data_media_types.h"
+#include "iv/iv_data.h"
+#include "iv/iv_rich_page.h"
 #include "storage/file_download_mtproto.h"
 #include "storage/storage_account.h"
+#include "storage/cache/storage_cache_database.h"
+#include "media/streaming/media_streaming_reader.h"
 #include "mtproto/sender.h"
 #include "core/file_utilities.h"
 #include "lang/lang_keys.h"
@@ -34,6 +47,7 @@
 #include <QtCore/QHash>
 #include <QtCore/QLockFile>
 #include <QtCore/QQueue>
+#include <QtCore/QSaveFile>
 #include <QtCore/QStorageInfo>
 #include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
@@ -50,6 +64,8 @@
 #include <QtWidgets/QVBoxLayout>
 
 #include <utility>
+#include <chrono>
+#include <future>
 
 namespace Export {
 namespace {
@@ -58,12 +74,85 @@ constexpr auto kParallelDownloads = 3;
 constexpr auto kParallelScans = 2;
 constexpr auto kPageSize = 100;
 constexpr auto kMaxAttempts = 3;
+constexpr auto kCacheReadTimeout = std::chrono::seconds(15);
 constexpr auto kDownloadTimeout = QStringView(u"Telegram stopped sending video data.");
+constexpr auto kRetainedUnavailable = QStringView(u"The locally kept video has no complete copy in the media cache.");
+
+QByteArray ReadCache(
+		Storage::Cache::Database &cache,
+		Storage::Cache::Key key,
+		const std::atomic<bool> &cancelled) {
+	if (!key || cancelled.load()) {
+		return {};
+	}
+	const auto result = std::make_shared<std::promise<QByteArray>>();
+	auto future = result->get_future();
+	cache.get(key, [=](QByteArray &&bytes) { result->set_value(std::move(bytes)); });
+	const auto deadline = std::chrono::steady_clock::now() + kCacheReadTimeout;
+	while (!cancelled.load() && std::chrono::steady_clock::now() < deadline) {
+		if (future.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready) {
+			return future.get();
+		}
+	}
+	return {};
+}
+
+QString CopyCachedVideo(
+		Storage::Cache::Database &cache,
+		Storage::Cache::Key key,
+		Storage::Cache::Database &streamingCache,
+		Storage::Cache::Key streamingKey,
+		const QString &partial,
+		qint64 size,
+		const std::atomic<bool> &cancelled,
+		bool privateFile) {
+	const auto bytes = VideoFiles::CompleteCachePayload(ReadCache(cache, key, cancelled), size);
+	if (cancelled.load()) {
+		return u"Cancelled"_q;
+	}
+	auto output = QSaveFile(partial);
+	if (!output.open(QIODevice::WriteOnly)
+		|| (privateFile && !output.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))) {
+		return u"Could not write the video to disk."_q;
+	}
+	auto writeFailed = false;
+	const auto write = [&](const QByteArray &part) {
+		if (cancelled.load()) {
+			return false;
+		}
+		writeFailed = (output.write(part) != part.size());
+		return !writeFailed;
+	};
+	const auto copied = !bytes.isEmpty()
+		? write(bytes)
+		: Media::Streaming::ReadCompleteCachedFile(
+			streamingKey,
+			size,
+			[&](Storage::Cache::Key key) { return ReadCache(streamingCache, key, cancelled); },
+			write);
+	if (cancelled.load()) {
+		return u"Cancelled"_q;
+	} else if (writeFailed || (copied && !output.commit())) {
+		return u"Could not write the video to disk."_q;
+	}
+	return copied ? QString() : kRetainedUnavailable.toString();
+}
 
 qint64 ScanFloodDelay(const MTP::Error &error) {
 	return MTP::IsFloodError(error)
 		? std::max(1, error.type().section('_', -1).toInt()) * qint64(1000)
 		: 0;
+}
+
+bool SourceRequiresBypass(not_null<PeerData*> source) {
+	if (const auto user = source->asUser()) {
+		return !user->allowsForwarding();
+	} else if (const auto chat = source->asChat()) {
+		return !chat->allowsForwarding();
+	} else if (const auto channel = source->asChannel()) {
+		return !channel->allowsForwarding();
+	}
+	return true;
 }
 
 template <typename Block>
@@ -250,6 +339,22 @@ struct MessageVideoMedia {
 			scan(data.vphoto(), restricted);
 		});
 	}
+	bool scanRich(const MTPRichMessage &message, bool restricted) {
+		const auto &data = message.data();
+		const auto &documents = data.vdocuments().v;
+		const auto selection = SelectPageVideos(documents, data.vblocks().v, automation);
+		if (selection.ambiguousDocument) {
+			block(AutomationExport::AmbiguousDocument);
+			return false;
+		}
+		for (auto i = 0; i != selection.unavailable; ++i) {
+			unavailable();
+		}
+		for (const auto index : selection.videos) {
+			scan(documents[index], restricted, true);
+		}
+		return !selection.videos.empty();
+	}
 	bool blockMutablePoll(const MTPDpoll &poll) {
 		if (mediaWatch) {
 			mediaWatch->observe({ Api::SharedHistoryMedia::Kind::Poll, poll.vid().v });
@@ -307,16 +412,7 @@ struct MessageVideoMedia {
 			}
 		}, [&](const MTPDmessageMediaInvoice &data) {
 			scan(data.vextended_media(), restricted);
-			if (const auto photo = data.vphoto()) {
-				photo->match([&](const auto &web) {
-					const auto kind = DescribeDocumentKind(web, automation);
-					if (kind == VideoRich::Kind::Ambiguous) {
-						block(AutomationExport::AmbiguousDocument);
-					} else if (kind == VideoRich::Kind::Video) {
-						unavailable();
-					}
-				});
-			}
+			scanInvoicePhoto(data);
 		}, [&](const MTPDmessageMediaPaidMedia &data) {
 			scan(data.vextended_media(), restricted);
 		}, [&](const MTPDmessageMediaWebPage &data) {
@@ -329,6 +425,18 @@ struct MessageVideoMedia {
 			unavailable();
 		}, [](const auto &) {
 		});
+	}
+	void scanInvoicePhoto(const MTPDmessageMediaInvoice &data) {
+		if (const auto photo = data.vphoto()) {
+			photo->match([&](const auto &web) {
+				const auto kind = DescribeDocumentKind(web, automation);
+				if (kind == VideoRich::Kind::Ambiguous) {
+					block(AutomationExport::AmbiguousDocument);
+				} else if (kind == VideoRich::Kind::Video) {
+					unavailable();
+				}
+			});
+		}
 	}
 	void scan(const MTPMessageExtendedMedia &value, bool restricted) {
 		ScanExtendedMedia(value, [&](const MTPMessageMedia &media) {
@@ -372,22 +480,7 @@ struct MessageVideoMedia {
 			scan(data.vdocument(), restricted);
 			scan(data.vattributes(), restricted);
 			if (const auto page = data.vcached_page()) {
-				const auto &content = page->data();
-				if (content.is_part() && partialWebPage()) {
-					return;
-				}
-				const auto &documents = content.vdocuments().v;
-				const auto selection = SelectPageVideos(documents, content.vblocks().v, automation);
-				if (selection.ambiguousDocument) {
-					block(AutomationExport::AmbiguousDocument);
-					return;
-				}
-				for (auto i = 0; i != selection.unavailable; ++i) {
-					unavailable();
-				}
-				for (const auto index : selection.videos) {
-					scan(documents[index], restricted);
-				}
+				scan(*page, restricted);
 			}
 		}, [&](const MTPDwebPagePending &) {
 			unavailable();
@@ -395,6 +488,24 @@ struct MessageVideoMedia {
 			unavailable();
 		}, [](const MTPDwebPageEmpty &) {
 		});
+	}
+	void scan(const MTPPage &page, bool restricted) {
+		const auto &content = page.data();
+		if (content.is_part() && partialWebPage()) {
+			return;
+		}
+		const auto &documents = content.vdocuments().v;
+		const auto selection = SelectPageVideos(documents, content.vblocks().v, automation);
+		if (selection.ambiguousDocument) {
+			block(AutomationExport::AmbiguousDocument);
+			return;
+		}
+		for (auto i = 0; i != selection.unavailable; ++i) {
+			unavailable();
+		}
+		for (const auto index : selection.videos) {
+			scan(documents[index], restricted);
+		}
 	}
 	void scan(const MTPWebPageAttribute &value, bool restricted) {
 		value.match([&](const MTPDwebPageAttributeStory &data) {
@@ -461,8 +572,238 @@ struct MessageVideoMedia {
 	}
 };
 
+// The wire scan sees server history. This second walk sees the same model
+// the history view reads, including local content and shared previews.
+struct DisplayedVideoMedia {
+	bool automation = false;
+	Fn<void(not_null<DocumentData*>, bool, bool)> video;
+	Fn<void()> incomplete;
+	Fn<void(AutomationExport)> block;
+	Fn<bool()> storyAttached;
+	ScanMediaWatch *mediaWatch = nullptr;
+
+	void scan(not_null<HistoryItem*> item, bool restricted) const {
+		if (item->hasUnrepresentedAttachments() || item->isEditingMedia()) {
+			incomplete();
+		}
+		if (const auto media = item->media()) {
+			if (automation && item->isDeletedByOther() && media->poll()) {
+				block(AutomationExport::RetainedPoll);
+			} else {
+				scan(*media, restricted);
+			}
+		}
+		if (const auto reply = item->Get<HistoryMessageReply>()) {
+			// A resolved reply points to another message. That message is
+			// checked in its own right if it belongs to this job.
+			if (const auto &media = reply->fields().externalMedia) {
+				scan(*media, restricted);
+			}
+		}
+		const auto shown = item->translatedRichPage();
+		const auto full = item->fullRichPage();
+		if (shown && (shown != full)) {
+			scan(*shown, restricted, true);
+		}
+		if (full) {
+			scan(*full, restricted, true);
+		}
+	}
+
+	void scan(const Data::Media &media, bool restricted) const {
+		restricted |= (media.ttlSeconds() != 0);
+		if (const auto page = media.webpage()) {
+			scan(*page, restricted);
+			return;
+		}
+		if (const auto document = media.document()) {
+			scan(document, restricted);
+			if (media.hasQualitiesList()) {
+				const auto video = document->video();
+				if (!video || video->qualities.empty()) {
+					incomplete();
+				} else {
+					for (const auto &quality : video->qualities) {
+						scan(quality, restricted, true);
+					}
+				}
+			}
+		}
+		scan(media.photo());
+		if (const auto invoice = media.invoice()) {
+			for (const auto &slot : invoice->extendedMedia) {
+				const auto photo = slot ? slot->photo() : nullptr;
+				if (!slot || (photo && (photo->extendedMediaPreview() || photo->isNull()))) {
+					incomplete();
+				} else {
+					scan(*slot, restricted);
+				}
+			}
+		}
+		if (const auto game = media.game()) {
+			scan(game->document, restricted);
+		}
+		if (const auto paper = media.paper()) {
+			scan(paper->document(), restricted);
+		}
+		if (const auto gift = media.gift()) {
+			scan(gift->document, restricted);
+			scan(gift->unique.get(), restricted);
+		}
+		if (const auto poll = media.poll()) {
+			if (mediaWatch) {
+				mediaWatch->observe({ Api::SharedHistoryMedia::Kind::Poll, poll->id });
+			}
+			if (automation && AutomationData::MutablePollAttachments(
+					poll->openAnswers(), poll->closed(),
+					ranges::any_of(poll->answers, [](const auto &answer) {
+						return bool(answer.media);
+					}))) {
+				block(AutomationExport::MutablePoll);
+			}
+			scan(poll->attachedMedia, restricted);
+			scan(poll->solutionMedia, restricted);
+			for (const auto &answer : poll->answers) {
+				scan(answer.media, restricted);
+			}
+		}
+		if (const auto story = media.storyId()) {
+			scanStory(media.parent()->history()->owner(), story, restricted);
+		}
+	}
+
+	void scan(const PollMedia &media, bool restricted) const {
+		scan(media.document, restricted);
+		scan(media.photo);
+		if (const auto page = media.webpage) {
+			scan(*page, restricted);
+		}
+	}
+
+	void scan(const Data::UniqueGift *gift, bool restricted) const {
+		if (gift) {
+			scan(gift->model.document, restricted);
+			scan(gift->pattern.document, restricted);
+		}
+	}
+
+	void scan(const WebPageData &page, bool restricted) const {
+		if (mediaWatch) {
+			mediaWatch->observe({ Api::SharedHistoryMedia::Kind::WebPage, page.id });
+		}
+		if (page.pendingTill || page.failed) {
+			incomplete();
+		}
+		scan(page.document, restricted);
+		scan(page.photo);
+		for (const auto &item : page.collage.items) {
+			if (const auto document = std::get_if<DocumentData*>(&item)) {
+				scan(*document, restricted, true);
+			} else {
+				scan(std::get<PhotoData*>(item));
+			}
+		}
+		if (page.iv) {
+			const auto &rich = page.iv->richPage();
+			if (!rich || page.iv->partial()) {
+				incomplete();
+			} else {
+				scan(*rich, restricted, false);
+			}
+		}
+		if (page.stickerSet) {
+			for (const auto &document : page.stickerSet->items) {
+				scan(document, restricted);
+			}
+		}
+		scan(page.uniqueGift.get(), restricted);
+		if (page.auction && page.auction->auctionGift) {
+			const auto &gift = *page.auction->auctionGift;
+			scan(gift.document, restricted);
+			scan(gift.unique.get(), restricted);
+		}
+		if (page.storyId) {
+			scanStory(page.owner(), page.storyId, restricted);
+		}
+	}
+
+	void scanStory(Data::Session &owner, FullStoryId id, bool restricted) const {
+		if (storyAttached()) {
+			return;
+		}
+		const auto story = owner.stories().lookup(id);
+		if (story) {
+			scan((*story)->document(), restricted || (*story)->forbidsForward());
+			scan((*story)->photo());
+		} else {
+			incomplete();
+		}
+	}
+
+	void scan(const Iv::RichPage &page, bool restricted, bool rich) const {
+		WalkDisplayedRichBlocks(page.blocks, [&](const auto &block, bool expected) {
+			scan(block.photo);
+			if (!block.document && (expected || block.documentId)) {
+				incomplete();
+			} else {
+				scan(block.document, restricted, expected, rich);
+			}
+		}, incomplete);
+	}
+
+	void scan(PhotoData *photo) const {
+		if (photo && (photo->hasVideo() || photo->extendedMediaVideoDuration())) {
+			// The video here has no document identity.
+			incomplete();
+		}
+	}
+
+	void scan(
+			DocumentData *document,
+			bool restricted,
+			bool expected = false,
+			bool rich = false) const {
+		if (!document) {
+			if (expected) {
+				incomplete();
+			}
+			return;
+		}
+		const auto kind = VideoRich::DocumentKind(
+			document->mimeString(),
+			{ document->filename() },
+			document->hasVideoAttribute() || document->isVideoFile()
+				|| document->isVideoMessage() || document->isGifv(),
+			automation);
+		if (kind == VideoRich::Kind::Video) {
+			if (!document->id || document->size <= 0 || !document->hasRemoteLocation()) {
+				incomplete();
+			} else {
+				video(document, restricted, rich);
+			}
+		} else if (expected || kind == VideoRich::Kind::Ambiguous) {
+			incomplete();
+		}
+	}
+};
+
 QString Bytes(qint64 value) {
 	return QString::number(value / (1024. * 1024.), 'f', 1) + u" MB"_q;
+}
+
+bool DownloadableVideo(const MTPDdocument &document) {
+	return document.vsize().v > 0 && document.vdc_id().v > 0 && document.vaccess_hash().v;
+}
+
+VideoFiles::Entry VideoOccurrence(FullMsgId origin, DocumentId document, qint64 size) {
+	return {
+		QString::number(origin.peer.value),
+		QString::number(origin.msg.bare),
+		QString::number(document),
+		QString(),
+		size,
+		u"pending"_q,
+	};
 }
 
 using State = VideoExportState;
@@ -534,6 +875,9 @@ public:
 		std::shared_ptr<ScanMediaWatch> mediaWatch,
 		bool partialHistory);
 	[[nodiscard]] bool automationFoundStoryAttachment(const QString &folder) const;
+	[[nodiscard]] std::optional<std::vector<FullMsgId>> recheckDisplayCoverage(
+		const QString &folder,
+		const AutomationData::Verdict &verdict) const;
 	[[nodiscard]] bool manualExportOwns(const QString &folder) const;
 	void stopAutomation(const QString &folder);
 	void setAutomationAttention(
@@ -550,6 +894,7 @@ private:
 		VideoFiles::Entry entry;
 		not_null<DocumentData*> document;
 		Data::FileOrigin origin;
+		FullMsgId messageId;
 		int attempts = 0;
 		bool requiresBypass = false;
 	};
@@ -562,6 +907,10 @@ private:
 		quint64 pollId = 0;
 		bool requiresBypass = false;
 	};
+	struct Occurrence {
+		qint64 size = 0;
+		int index = -1;
+	};
 	struct Job {
 		explicit Job(not_null<PeerData*> value) : peer(value) {
 		}
@@ -571,14 +920,18 @@ private:
 			}
 			state = State::Failed;
 		}
+		[[nodiscard]] bool sourceRequiresBypass(not_null<PeerData*> source) const {
+			return SourceRequiresBypass(source) || (source != peer && migratedNoForwards);
+		}
 
 		not_null<PeerData*> peer;
 		QString parent;
 		QString folder;
 		VideoFiles::Manifest manifest;
 		std::vector<Video> videos;
-		QHash<QString, qint64> discovered;
+		QHash<QString, Occurrence> discovered;
 		std::vector<not_null<PeerData*>> sources;
+		std::vector<FullMsgId> retainedItems;
 		QQueue<RichPreview> richPreviews;
 		QQueue<QuizSolution> quizSolutions;
 		int source = 0;
@@ -615,6 +968,7 @@ private:
 		bool partialWebPage = false;
 		bool scanRequestFailed = false;
 		bool sourcesReady = false;
+		bool migratedNoForwards = false;
 		bool ioPending = false;
 		bool needsSave = false;
 		qint64 speedBytes = 0;
@@ -638,8 +992,9 @@ private:
 	void scanFailed(Job &job, const MTP::Error *error);
 	void scanProgressed(Job &job);
 	void validateDiscovered(Job &job);
+	void scanDisplayed(Job &job);
 	void receive(Job &job, const MTPmessages_Messages &result);
-	void richMedia(
+	bool richMedia(
 		Job &job,
 		FullMsgId origin,
 		const MTPRichMessage &message,
@@ -662,12 +1017,19 @@ private:
 		FullMsgId origin,
 		not_null<DocumentData*> document,
 		bool requiresBypass,
-		bool rich);
+		bool rich,
+		bool retained = false);
 	void pump();
 	void beginIO(Job &job);
 	void endIO(Job &job);
 	void download(Job &job, int index);
-	void finish(Job &job, int generation, QString error, bool publish);
+	void tryRetainedCopy(Job &job, int generation, const QString &partial);
+	void finish(
+		Job &job,
+		int generation,
+		QString error,
+		QString partial = {},
+		Fn<QString()> stage = {});
 	void save(Job &job);
 	void stop(Job &job, State state);
 	void resume(Job &job);
@@ -931,6 +1293,53 @@ AutomationStart VideoManager::Impl::startAutomation(
 	return AutomationStart::Started;
 }
 
+std::optional<std::vector<FullMsgId>> VideoManager::Impl::recheckDisplayCoverage(
+		const QString &folder,
+		const AutomationData::Verdict &verdict) const {
+	for (const auto &job : _jobs) {
+		if (!job->automation || !job->rescan || job->folder != folder
+			|| job->state != State::Complete || job->changed) {
+			continue;
+		}
+		auto items = std::vector<FullMsgId>();
+		auto videos = AutomationData::DisplayedVideos();
+		auto incomplete = false;
+		const auto fail = [&] { incomplete = true; };
+		for (const auto source : job->sources) {
+			const auto requiresBypass = job->sourceRequiresBypass(source);
+			_session->data().enumerateMessages(source->id, [&](not_null<HistoryItem*> item) {
+				const auto origin = item->fullId();
+				if (item->isDeletedByOther()) {
+					items.push_back(origin);
+				}
+				DisplayedVideoMedia{
+					.automation = true,
+					.video = [&](not_null<DocumentData*> document, bool restricted, bool) {
+						if (restricted && !_session->settings().bypassCopyProtection()) {
+							fail();
+							return;
+						}
+						const auto entry = VideoOccurrence(origin, document->id, document->size);
+						const auto key = VideoFiles::Key(entry);
+						incomplete |= (videos.value(key, entry.size) != entry.size);
+						videos.insert(key, entry.size);
+					},
+					.incomplete = fail,
+					.block = [&](AutomationExport) { fail(); },
+					.storyAttached = [&] { fail(); return true; },
+				}.scan(item, requiresBypass || item->hasForwardProtection());
+			});
+		}
+		std::sort(items.begin(), items.end());
+		if (!incomplete && items == job->retainedItems
+			&& AutomationData::DisplayedVideosCovered(videos, job->manifest, verdict)) {
+			return items;
+		}
+		break;
+	}
+	return std::nullopt;
+}
+
 bool VideoManager::Impl::automationFoundStoryAttachment(const QString &folder) const {
 	return ranges::any_of(_jobs, [&](const auto &job) {
 		return job->automation && job->folder == folder && job->hasStoryAttachment;
@@ -1043,6 +1452,7 @@ void VideoManager::Impl::prepare(Job &value) {
 	}
 	job->videos.clear();
 	job->discovered.clear();
+	job->retainedItems.clear();
 	job->richPreviews.clear();
 	job->quizSolutions.clear();
 	job->quizIncomplete = false;
@@ -1054,6 +1464,7 @@ void VideoManager::Impl::prepare(Job &value) {
 	job->waitFailure.clear();
 	job->channelVersion = {};
 	job->sourcesReady = !job->automation;
+	job->migratedNoForwards = false;
 	job->current = -1;
 	job->waitUntil = 0;
 	job->needsSave = false;
@@ -1188,11 +1599,34 @@ void VideoManager::Impl::scan(Job &job) {
 			sendScanRequest(job, MTPchannels_GetFullChannel(
 				channel->inputChannel()
 			), [=, &job](const MTPmessages_ChatFull &result) {
-				_session->api().processFullPeer(channel, result);
-				if (!channel->wasFullUpdated()) {
+				const auto &data = result.c_messages_chatFull();
+				const auto channelId = peerToChannel(channel->id).bare;
+				const auto migrated = data.vfull_chat().match([&](const MTPDchannelFull &full) {
+					return ReadVideoMigration(full, channelId);
+				}, [&](const MTPDcommunityFull &full) {
+					return ReadVideoMigration(full, channelId);
+				}, [](const MTPDchatFull &) -> std::optional<std::uint64_t> {
+					return std::nullopt;
+				});
+				if (!migrated) {
 					job.state = State::Failed;
 					job.error = u"Could not confirm the channel's history sources."_q;
+					return;
 				}
+				// Applying full info here can clear locally kept messages before the scan.
+				if (*migrated) {
+					job.sources.push_back(_session->data().chat(*migrated));
+					for (const auto &entry : data.vchats().v) {
+						if (entry.type() == mtpc_chat) {
+							const auto &chat = entry.c_chat();
+							job.migratedNoForwards |= chat.vid().v == *migrated && chat.is_noforwards();
+						}
+					}
+				} else if (const auto known = channel->getMigrateFromChat()) {
+					job.sources.push_back(known);
+				}
+				job.sourcesReady = true;
+				scanProgressed(job);
 			});
 			return;
 		}
@@ -1258,7 +1692,7 @@ void VideoManager::Impl::loadRichPreview(Job &job) {
 			job,
 			FullMsgId(source->id, preview.id),
 			*rich,
-			preview.requiresBypass || full->is_noforwards() || !source->allowsForwarding());
+			preview.requiresBypass || full->is_noforwards() || job.sourceRequiresBypass(source));
 	}, [=, &job](const MTP::Error &error) {
 		if (Api::IsHistoryAccessError(error)) {
 			scanFailed(job, &error);
@@ -1393,7 +1827,7 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 		return;
 	}
 	const auto source = job.sources[job.source];
-	const auto requiresBypass = !source->allowsForwarding();
+	const auto requiresBypass = job.sourceRequiresBypass(source);
 	if (job.manifest.scanStats.size() == job.source) {
 		job.manifest.scanStats.push_back({
 			.requiresBypass = requiresBypass,
@@ -1405,14 +1839,24 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 	if (messages.isEmpty()) {
 		if (++job.source < int(job.sources.size())) {
 			job.offset = job.snapshot = 0;
-		} else if (job.quizIncomplete && job.automation) {
+			return;
+		}
+		scanDisplayed(job);
+		if (job.state != State::Scanning || job.hasStoryAttachment) {
+			job.state = State::Failed;
+			return;
+		}
+		const auto keys = QSet<QString>(job.discovered.keyBegin(), job.discovered.keyEnd());
+		if (job.automation) {
+			job.manifest.unavailable += AutomationData::MissingRetainedOccurrences(job.manifest, keys);
+		}
+		if (job.quizIncomplete && job.automation) {
 			job.state = State::Failed;
 			job.error = u"Telegram did not reveal the full quiz solution."_q;
 		} else if (job.rescan) {
 			job.mediaWatch->finish();
 			job.mediaWatch.reset();
 			if (!job.partialHistory) {
-				const auto keys = QSet<QString>(job.discovered.keyBegin(), job.discovered.keyEnd());
 				job.changed |= !AutomationData::SameOccurrences(job.manifest, keys);
 			}
 			job.state = job.manifest.unavailable ? State::Failed : State::Complete;
@@ -1476,6 +1920,47 @@ void VideoManager::Impl::receive(Job &job, const MTPmessages_Messages &result) {
 	job.needsSave = !job.automation;
 }
 
+void VideoManager::Impl::scanDisplayed(Job &job) {
+	for (auto i = 0; i != int(job.sources.size()); ++i) {
+		const auto source = job.sources[i];
+		const auto requiresBypass = job.sourceRequiresBypass(source);
+		auto &stats = job.manifest.scanStats[i];
+		_session->data().enumerateMessages(source->id, [&](not_null<HistoryItem*> item) {
+			const auto origin = item->fullId();
+			const auto deleted = item->isDeletedByOther();
+			auto found = false;
+			DisplayedVideoMedia{
+				.automation = job.automation,
+				.video = [&](not_null<DocumentData*> document, bool restricted, bool rich) {
+					found = true;
+					const auto entry = VideoOccurrence(origin, document->id, document->size);
+					const auto retained = deleted
+						|| !job.discovered.contains(VideoFiles::Key(entry));
+					addVideo(job, origin, document, restricted, rich, retained);
+				},
+				.incomplete = [&] {
+					if (job.automation) {
+						job.blockMediaScan(AutomationExport::DisplayIncomplete);
+					} else {
+						++job.manifest.unavailable;
+					}
+				},
+				.block = [&](AutomationExport reason) { job.blockMediaScan(reason); },
+				.storyAttached = [&] {
+					job.hasStoryAttachment |= job.automation;
+					return job.automation;
+				},
+				.mediaWatch = job.mediaWatch.get(),
+			}.scan(item, requiresBypass || item->hasForwardProtection());
+			if (deleted) {
+				stats.retainedDeletedVideoMessages += found;
+				job.retainedItems.push_back(origin);
+			}
+		});
+	}
+	std::sort(job.retainedItems.begin(), job.retainedItems.end());
+}
+
 void VideoManager::Impl::validateDiscovered(Job &job) {
 	const auto keys = QSet<QString>(job.discovered.keyBegin(), job.discovered.keyEnd());
 	AutomationData::PruneUnseen(job.manifest, keys);
@@ -1506,7 +1991,9 @@ void VideoManager::Impl::validateDiscovered(Job &job) {
 			for (auto &video : job.videos) {
 				const auto old = job.manifest.entries.constFind(VideoFiles::Key(video.entry));
 				if (old != job.manifest.entries.cend() && old->status == u"complete"_q) {
+					const auto retained = video.entry.retained;
 					video.entry = *old;
+					video.entry.retained |= retained;
 				}
 			}
 			job.needsSave = true;
@@ -1514,22 +2001,16 @@ void VideoManager::Impl::validateDiscovered(Job &job) {
 	});
 }
 
-void VideoManager::Impl::richMedia(
+bool VideoManager::Impl::richMedia(
 		Job &job,
 		FullMsgId origin,
 		const MTPRichMessage &message,
 		bool requiresBypass) {
-	const auto &data = message.data();
-	const auto &documents = data.vdocuments().v;
-	const auto selection = SelectPageVideos(documents, data.vblocks().v, job.automation);
-	if (selection.ambiguousDocument) {
-		job.blockMediaScan(AutomationExport::AmbiguousDocument);
-		return;
-	}
-	job.manifest.unavailable += selection.unavailable;
-	for (const auto index : selection.videos) {
-		scanDocument(job, origin, documents[index], requiresBypass, true, true);
-	}
+	auto visitor = mediaVisitor(job, origin);
+	visitor.document = [&](const MTPDocument &value, bool restricted, bool expected) {
+		scanDocument(job, origin, value, restricted, expected, true);
+	};
+	return visitor.scanRich(message, requiresBypass);
 }
 
 MessageVideoMedia VideoManager::Impl::mediaVisitor(Job &job, FullMsgId origin) {
@@ -1605,7 +2086,14 @@ void VideoManager::Impl::scanDocument(
 		return;
 	}
 	const auto &entry = value.c_document();
-	if (entry.vsize().v <= 0 || entry.vdc_id().v <= 0 || !entry.vaccess_hash().v) {
+	if (!DownloadableVideo(entry)) {
+		++job.manifest.unavailable;
+		return;
+	}
+	const auto stored = _session->data().document(description.id);
+	// A history response must not overwrite the size of a document already
+	// used by the display model and then verify that same overwritten size.
+	if (stored->date && stored->size != entry.vsize().v) {
 		++job.manifest.unavailable;
 		return;
 	}
@@ -1622,40 +2110,41 @@ void VideoManager::Impl::addVideo(
 		FullMsgId origin,
 		not_null<DocumentData*> document,
 		bool requiresBypass,
-		bool rich) {
+		bool rich,
+		bool retained) {
 	if (requiresBypass && !_session->settings().bypassCopyProtection()) {
 		++job.manifest.unavailable;
 		return;
 	}
-	if (document->size <= 0 || !document->hasRemoteLocation()) {
+	if (!document->id || document->size <= 0 || !document->hasRemoteLocation()) {
 		++job.manifest.unavailable;
 		return;
 	}
-	auto entry = VideoFiles::Entry{
-		QString::number(origin.peer.value),
-		QString::number(origin.msg.bare),
-		QString::number(document->id),
-		QString(),
-		document->size,
-		u"pending"_q,
-	};
+	auto entry = VideoOccurrence(origin, document->id, document->size);
 	const auto key = VideoFiles::Key(entry);
 	const auto seen = job.discovered.constFind(key);
 	if (seen != job.discovered.cend()) {
-		if (*seen != entry.size) {
+		if (seen->size != entry.size) {
 			++job.manifest.unavailable;
+		}
+		if (seen->index >= 0) {
+			auto &video = job.videos[seen->index];
+			video.entry.retained |= retained;
+			video.requiresBypass |= requiresBypass;
 		}
 		return;
 	}
-	job.discovered.insert(key, entry.size);
+	job.discovered.insert(key, { entry.size, job.rescan ? -1 : int(job.videos.size()) });
 	entry.name = VideoFiles::FileName(entry, document->filename());
 	const auto old = job.manifest.entries.constFind(key);
 	if (job.rescan) {
 		job.changed |= old == job.manifest.entries.cend() || old->size != entry.size;
 		return;
 	}
+	entry.retained = retained;
 	if (old != job.manifest.entries.cend() && old->size == entry.size) {
 		entry.name = old->name;
+		entry.retained |= old->retained;
 		if (!job.automation && old->status == u"complete"_q) {
 			entry.status = old->status;
 			entry.sha256 = old->sha256;
@@ -1666,6 +2155,7 @@ void VideoManager::Impl::addVideo(
 		std::move(entry),
 		document,
 		rich ? Data::FileOrigin(Data::FileOriginRichMessage{ origin }) : Data::FileOrigin(origin),
+		origin,
 		0,
 		requiresBypass,
 	});
@@ -1717,7 +2207,7 @@ void VideoManager::Impl::pump() {
 			&& job->downloadProgress.stalled(job->loader->currentOffset(), now)) {
 			job->loading.destroy();
 			job->loader->cancel();
-			finish(*job, job->generation, kDownloadTimeout.toString(), false);
+			finish(*job, job->generation, kDownloadTimeout.toString());
 		}
 		scans += (job->request != 0);
 		active += (job->loader != nullptr || (job->ioPending && job->waitFailure.isEmpty()));
@@ -1801,12 +2291,12 @@ void VideoManager::Impl::download(Job &job, int index) {
 	auto &video = job.videos[index];
 	if (!_session->settings().bypassCopyProtection()
 		&& (video.requiresBypass || !job.peer->allowsForwarding())) {
-		finish(job, generation, u"Copy protection is enabled."_q, false);
+		finish(job, generation, u"Copy protection is enabled."_q);
 		return;
 	}
 	const auto path = QDir(job.folder).filePath(video.entry.name);
 	const auto reuse = [&] {
-		if (job.automation) {
+		if (job.automation || video.entry.retained) {
 			return QString();
 		}
 		const auto saved = _completed.value(video.document->id);
@@ -1853,11 +2343,11 @@ void VideoManager::Impl::download(Job &job, int index) {
 				if (copied) {
 					job.videos[job.current].entry.sha256 = manifest.entries[key].sha256;
 				}
-				finish(job, generation, error, false);
+				finish(job, generation, error);
 				return;
 			}
 			if (job.state != State::Downloading && job.state != State::Scanning) {
-				finish(job, generation, u"Cancelled"_q, false);
+				finish(job, generation, u"Cancelled"_q);
 				return;
 			}
 			auto &video = job.videos[job.current];
@@ -1878,13 +2368,17 @@ void VideoManager::Impl::download(Job &job, int index) {
 			job.loader->updates() | rpl::on_next_error_done(
 				[] {},
 				[=, &job](const FileLoader::Error &error) {
+					if (error.failureReason == FileLoader::FailureReason::FileReferenceFailure) {
+						crl::on_main(weak, [=, &job] { tryRetainedCopy(job, generation, partial); });
+						return;
+					}
 					const auto text = error.failureReason == FileLoader::FailureReason::FileWriteFailure
 						? u"Could not write the video to disk."_q
 						: u"Telegram could not download this video."_q;
-					crl::on_main(weak, [=, &job] { finish(job, generation, text, false); });
+					crl::on_main(weak, [=, &job] { finish(job, generation, text); });
 				},
 				[=, &job] {
-					crl::on_main(weak, [=, &job] { finish(job, generation, QString(), true); });
+					crl::on_main(weak, [=, &job] { finish(job, generation, QString(), partial); });
 				},
 				job.loading);
 			job.loader->start();
@@ -1892,20 +2386,65 @@ void VideoManager::Impl::download(Job &job, int index) {
 	});
 }
 
+void VideoManager::Impl::tryRetainedCopy(Job &job, int generation, const QString &partial) {
+	if (generation != job.generation || job.current < 0) {
+		return;
+	}
+	auto &video = job.videos[job.current];
+	const auto item = _session->data().message(video.messageId);
+	auto matches = false;
+	if (item) {
+		DisplayedVideoMedia{
+			.video = [&](not_null<DocumentData*> document, bool restricted, bool) {
+				if (document == video.document && document->size == video.entry.size) {
+					matches = true;
+					video.requiresBypass |= restricted;
+				}
+			},
+			.incomplete = [] {},
+			.block = [](AutomationExport) {},
+			.storyAttached = [] { return false; },
+		}.scan(item, job.sourceRequiresBypass(item->history()->peer) || item->hasForwardProtection());
+	}
+	if (!matches) {
+		finish(job, generation, u"Telegram could not download this video."_q);
+		return;
+	}
+	video.entry.retained = true;
+	if (!_session->settings().bypassCopyProtection()
+		&& (video.requiresBypass || !job.peer->allowsForwarding())) {
+		finish(job, generation, u"Copy protection is enabled."_q);
+		return;
+	}
+	const auto document = video.document;
+	const auto key = document->cacheKey();
+	const auto streamingKey = document->bigFileBaseCacheKey();
+	const auto cache = &_session->data().cache();
+	const auto streamingCache = &_session->data().cacheBigFile();
+	const auto size = video.entry.size;
+	const auto cancelled = job.cancelled;
+	const auto privateFile = job.manifest.privateFiles;
+	finish(job, generation, QString(), partial, [=] {
+		return CopyCachedVideo(
+			*cache, key, *streamingCache, streamingKey,
+			partial, size, *cancelled, privateFile);
+	});
+}
+
 void VideoManager::Impl::finish(
 		Job &job,
 		int generation,
 		QString error,
-		bool publish) {
+		QString partial,
+		Fn<QString()> stage) {
 	if (generation != job.generation || job.current < 0) {
 		return;
 	}
-	const auto partial = job.loader ? job.loader->fileName() : QString();
 	job.loading.destroy();
 	job.loader = nullptr;
 	auto &video = job.videos[job.current];
 	const auto path = QDir(job.folder).filePath(video.entry.name);
-	if (publish) {
+	if (!partial.isEmpty()) {
 		beginIO(job);
 		const auto size = video.entry.size;
 		auto manifest = job.manifest;
@@ -1917,17 +2456,19 @@ void VideoManager::Impl::finish(
 		const auto cancelled = job.cancelled;
 		_workers.start([=, &job, weak = base::make_weak(this)]() mutable {
 			auto &entry = manifest.entries[key];
-			entry.sha256 = VideoFiles::Checksum(partial, cancelled.get());
-			entry.status = u"complete"_q;
-			auto error = QString();
-			if (cancelled->load()) {
-				error = u"Cancelled"_q;
-			} else if (entry.sha256.isEmpty()) {
-				error = u"Could not verify the downloaded file."_q;
-			} else {
-				error = VideoFiles::Write(folder, manifest);
-				if (error.isEmpty()) {
-					error = VideoFiles::Publish(partial, path, size, manifest.privateFiles);
+			auto error = stage ? stage() : QString();
+			if (error.isEmpty()) {
+				entry.sha256 = VideoFiles::Checksum(partial, cancelled.get());
+				entry.status = u"complete"_q;
+				if (cancelled->load()) {
+					error = u"Cancelled"_q;
+				} else if (entry.sha256.isEmpty()) {
+					error = u"Could not verify the downloaded file."_q;
+				} else {
+					error = VideoFiles::Write(folder, manifest);
+					if (error.isEmpty()) {
+						error = VideoFiles::Publish(partial, path, size, manifest.privateFiles);
+					}
 				}
 			}
 			if (!error.isEmpty()) {
@@ -1939,7 +2480,7 @@ void VideoManager::Impl::finish(
 					return;
 				}
 				job.videos[job.current].entry.sha256 = entry.sha256;
-				finish(job, generation, error, false);
+				finish(job, generation, error);
 			});
 		});
 		return;
@@ -1965,6 +2506,9 @@ void VideoManager::Impl::finish(
 		job.waitUntil = _clock.elapsed() + 2000 * video.attempts;
 	} else if (error != u"Cancelled"_q) {
 		video.entry.status = u"failed"_q;
+		if (error == kRetainedUnavailable) {
+			++job.manifest.unavailable;
+		}
 		if (error == kDownloadTimeout) {
 			job.state = State::Failed;
 		}
@@ -2071,7 +2615,7 @@ void VideoManager::Impl::refresh() {
 				++done;
 				bytes += video.entry.size;
 			} else if (video.entry.status == u"failed"_q) {
-				++failed;
+				failed += (video.entry.error != kRetainedUnavailable);
 				if (firstError.isEmpty()) {
 					firstError = video.entry.name + u": "_q + video.entry.error;
 				}
@@ -2206,6 +2750,12 @@ AutomationStart VideoManager::startAutomation(
 		std::shared_ptr<ScanMediaWatch> mediaWatch,
 		bool partialHistory) {
 	return _impl->startAutomation(peer, folder, std::move(mediaWatch), partialHistory);
+}
+
+std::optional<std::vector<FullMsgId>> VideoManager::recheckDisplayCoverage(
+		const QString &folder,
+		const AutomationData::Verdict &verdict) const {
+	return _impl->recheckDisplayCoverage(folder, verdict);
 }
 
 bool VideoManager::automationFoundStoryAttachment(const QString &folder) const {

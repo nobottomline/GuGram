@@ -56,6 +56,7 @@ public:
 		NoFailure,
 		FileWriteFailure,
 		OtherFailure,
+		FileReferenceFailure,
 	};
 
 	struct Error {
